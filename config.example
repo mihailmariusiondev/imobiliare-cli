@@ -1,0 +1,3 @@
+# Copy to ${XDG_CONFIG_HOME:-~/.config}/imobiliare/config.
+# An environment variable of the same name overrides this value.
+IMOBILIARE_MAX_AGE=900

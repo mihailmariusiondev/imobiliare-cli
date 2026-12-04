@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "imobiliare-cli"
+version = "0.2.0"
+license = "MIT"
+license-files = ["LICENSE"]
+description = "Read public Imobiliare.ro property listings and compare local price snapshots."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["Protego==0.7.0"]
+
+[project.scripts]
+imobiliare = "imobiliare.cli:main"
+
+[dependency-groups]
+dev = ["pytest==9.2.0", "pytest-socket==0.8.1"]
+
+[tool.setuptools.package-data]
+imobiliare = ["data/*"]
+
+[tool.pytest.ini_options]
+addopts = "--disable-socket"
+testpaths = ["tests"]

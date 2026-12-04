@@ -1,0 +1,25 @@
+{
+  "search": {
+    "entry": {
+      "source_url": "https://www.imobiliare.ro/vanzare-apartamente/judetul-bihor/oradea",
+      "retrieved_utc": "2024-04-01T00:00:00Z",
+      "status": 200,
+      "body": "<div id=\"app\" data-page=\"{&quot;component&quot;: &quot;SyntheticSearch&quot;, &quot;props&quot;: {&quot;listings&quot;: {&quot;data&quot;: [{&quot;id&quot;: 100000001, &quot;url&quot;: &quot;/oferta/apartament-de-vanzare-exemplu-100000001&quot;, &quot;title&quot;: &quot;Example apartment&quot;}], &quot;total&quot;: 1, &quot;current_page&quot;: 1, &quot;last_page&quot;: 1, &quot;next_page_url&quot;: null}}, &quot;url&quot;: &quot;/vanzare-apartamente/judetul-bihor/oradea&quot;, &quot;version&quot;: &quot;synthetic-v1&quot;}\"></div>"
+    },
+    "required_fields": [
+      "search.results",
+      "search.results[].url"
+    ]
+  },
+  "detail": {
+    "entry": {
+      "source_url": "https://www.imobiliare.ro/oferta/apartament-de-vanzare-exemplu-100000001",
+      "retrieved_utc": "2024-04-01T00:00:00Z",
+      "status": 200,
+      "body": "<div id=\"app\" data-page=\"{&quot;component&quot;: &quot;SyntheticDetail&quot;, &quot;props&quot;: {&quot;listing&quot;: {&quot;id&quot;: 100000001, &quot;url&quot;: &quot;/oferta/apartament-de-vanzare-exemplu-100000001&quot;, &quot;title&quot;: &quot;Example apartment&quot;, &quot;price&quot;: {&quot;amount&quot;: 80000, &quot;currency&quot;: &quot;EUR&quot;, &quot;previousPrice&quot;: 85000}, &quot;roomCount&quot;: 2, &quot;usableArea&quot;: 50, &quot;builtArea&quot;: 59, &quot;floor&quot;: &quot;Etaj 2 / 5&quot;, &quot;totalFloors&quot;: 5, &quot;constructionYear&quot;: 1999, &quot;location&quot;: {&quot;city&quot;: &quot;Oradea&quot;, &quot;county&quot;: &quot;Bihor&quot;, &quot;area&quot;: &quot;Example area&quot;, &quot;address&quot;: &quot;Example street&quot;, &quot;lat&quot;: &quot;47.123&quot;, &quot;lng&quot;: 21.99}, &quot;seller_type&quot;: &quot;individual&quot;, &quot;createdAt&quot;: &quot;2024-03-01T00:00:00Z&quot;, &quot;publishedAt&quot;: &quot;2024-03-02T00:00:00Z&quot;, &quot;refreshedAt&quot;: &quot;2024-03-03T00:00:00Z&quot;, &quot;modifiedAt&quot;: &quot;2024-03-04T00:00:00Z&quot;, &quot;viewCount&quot;: 9, &quot;images&quot;: [&quot;https://example.invalid/apt.jpg&quot;], &quot;description&quot;: &quot;Synthetic listing.&quot;, &quot;features&quot;: [&quot;balcony&quot;], &quot;contactDetails&quot;: {&quot;phone&quot;: &quot;placeholder&quot;}}}, &quot;url&quot;: &quot;/oferta/apartament-de-vanzare-exemplu-100000001&quot;, &quot;version&quot;: &quot;synthetic-v1&quot;}\"></div>"
+    },
+    "required_fields": [
+      "detail.listing"
+    ]
+  }
+}

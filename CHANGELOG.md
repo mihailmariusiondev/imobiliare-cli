@@ -1,0 +1,23 @@
+# Changelog
+
+## Unreleased
+
+- Generate the command inventory from CLI help and add an example configuration.
+
+- Report unavailable optional listing and pagination fields in `data.warnings`. Required structure failures identify the command and field in the JSON envelope and in selftest rows.
+- Expand offline tests across supported flag and payload variants.
+
+- Added offline and live read selftest with listing discovery, a failure table and cooldown handling.
+- Report parser drift with the failing command and field. Retry guidance distinguishes connection failures from an active cooldown.
+- Pace public requests at least 10 seconds apart.
+- Added a comparison script for independently captured public-page results.
+
+- README: no `--sort`, because robots.txt disallows `sort=` and `sortby=`; sort exported rows locally.
+
+## 0.2.0 (2026-11-29)
+
+- Release files: MIT `LICENSE`, `SECURITY.md`, this changelog, licence in `pyproject.toml`.
+
+## 0.1.0
+
+- Read-only client with the JSON envelope (schema 2), documented exit codes, offline `doctor`, cool-down on 403/429/challenges and an offline test suite. Earlier history is in git.

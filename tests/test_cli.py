@@ -1,0 +1,470 @@
+import html
+from io import BytesIO
+import json
+from pathlib import Path
+import shutil
+import socket
+from urllib.error import HTTPError, URLError
+
+import pytest
+from pytest_socket import SocketBlockedError
+
+from imobiliare import cli
+from imobiliare.client import Client, Failure, ORIGIN, ROBOTS, public_url
+from imobiliare.drift import resource
+from imobiliare.history import compare, observations, save_snapshot, scope_key
+from imobiliare.site import detail_page, search_page
+
+
+@pytest.fixture(autouse=True)
+def isolated(tmp_path, monkeypatch):
+    for key in ("CACHE", "CONFIG", "STATE", "DATA"):
+        monkeypatch.setenv(f"XDG_{key}_HOME", str(tmp_path / key.lower()))
+    monkeypatch.delenv("IMOBILIARE_MAX_AGE", raising=False)
+    monkeypatch.setattr("imobiliare.client.time.sleep", lambda _: None)
+
+
+@pytest.fixture
+def sample():
+    return resource("shape.json")
+
+
+def invoke(args, capsys):
+    code = cli.main(args)
+    envelope = json.loads(capsys.readouterr().out)
+    assert set(envelope) == {"schema_version", "ok", "outcome", "exit_code", "data", "error"}
+    assert envelope["schema_version"] == 2
+    assert envelope["exit_code"] == code
+    assert envelope["ok"] is (code == 0)
+    if code:
+        assert set(envelope["error"]) == {"code", "message", "retryable", "write_happened", "next_step"}
+        assert envelope["error"]["write_happened"] is False
+    else:
+        assert envelope["error"] is None
+    return envelope
+
+
+def fake_http(monkeypatch, responses):
+    requests = []
+
+    class Response(BytesIO):
+        def __init__(self, status, headers, body):
+            super().__init__(body)
+            self.status = status
+            self.headers = headers
+
+    def open_request(request, timeout):
+        requests.append(request)
+        status, headers, body = responses.pop(0)
+        if status >= 400:
+            raise HTTPError(request.full_url, status, "test", headers, BytesIO(body))
+        return Response(status, headers, body)
+
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", lambda _, *a, **k: open_request(*a, **k))
+    return requests
+
+
+def test_network_is_blocked():
+    with pytest.raises(SocketBlockedError):
+        socket.socket()
+
+
+def test_doctor_and_drift_offline(sample, capsys, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("offline command attempted HTTP")
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", unexpected)
+    doctor = invoke(["--json", "doctor"], capsys)["data"]
+    assert doctor["requests"] == 0 and doctor["auth_source"] == "none"
+    assert doctor["secret_names"] == [] and doctor["robots"]["status"] is None
+    assert len(doctor["exit_codes"]) == 6
+    assert invoke(["drift", "--json"], capsys)["data"]["checked"]["detail"]["web_version"] == "synthetic-v1"
+
+
+@pytest.mark.parametrize("args", [["search", "--all"], ["detail", "--max-ag", "2"], ["raw", "/api/ad"],
+                                  ["search", "--min-price", "nan"], ["search", "--format", "csv"],
+                                  ["history", "snapshot", "--confirm"]])
+def test_usage(args, capsys):
+    assert invoke(["--json", *args], capsys)["exit_code"] == 2
+
+
+@pytest.mark.parametrize(("status", "headers", "body"), [
+    (403, {}, b"no"), (429, {"Retry-After": "120"}, b"too many"),
+    (200, {"cf-mitigated": "challenge"}, b"no"),
+    (200, {}, b"<script src='https://ct.captcha-delivery.com/c.js'></script>"),
+    (503, {}, b"<title>Attention Required!</title>"),
+])
+def test_blocks_are_persistent_and_never_replayed(status, headers, body, capsys, monkeypatch):
+    requests = fake_http(monkeypatch, [(status, headers, body)])
+    first = invoke(["doctor", "--live", "--json"], capsys)
+    assert first["exit_code"] == 5 and first["data"]["requests"] == 1
+    assert first["error"]["next_step"] == "Wait until the indicated cooldown expires before retrying the read."
+    assert invoke(["doctor", "--live", "--json"], capsys)["outcome"] == "cooldown"
+    doctor = invoke(["doctor", "--json"], capsys)["data"]
+    assert doctor["cooldown"]["until"] > 0
+    assert len(requests) == 1 and requests[0].get_method() == "GET"
+    assert requests[0].full_url == ROBOTS
+
+
+@pytest.mark.parametrize(("status", "expected"), [(401, 3), (503, 4), (302, 4)])
+def test_other_failures(status, expected, capsys, monkeypatch):
+    requests = fake_http(monkeypatch, [(status, {}, b"error")])
+    result = invoke(["doctor", "--live", "--json"], capsys)
+    assert result["exit_code"] == expected
+    if expected == 3:
+        assert result["error"]["next_step"] == "This tool only uses anonymous public reads."
+    assert len(requests) == 1
+
+
+def test_robots_exact_allow_and_shared_cache(monkeypatch, capsys):
+    robots = b"User-agent: *\nDisallow: /*page=*\nAllow: /*?page=2$\nDisallow: /*min-price=*\nDisallow: /api/\n"
+    requests = fake_http(monkeypatch, [(200, {}, robots), (200, {}, b"<html></html>")])
+    assert invoke(["doctor", "--live", "--json"], capsys)["data"]["requests"] == 1
+    Client(900).get("/vanzare-apartamente?page=2")
+    for _ in range(2):
+        with pytest.raises(Failure, match="robots.txt disallows"):
+            Client(900).get("/vanzare-apartamente?page=11")
+    assert Client(900).get("/vanzare-apartamente?page=2")["status"] == 200
+    assert len(requests) == 2
+    assert all(req.get_method() == "GET" for req in requests)
+
+
+@pytest.mark.parametrize("value", ["https://example.invalid/robots.txt", "https://user" + ":pass@www.imobiliare.ro/robots.txt",  # split: a credential-shaped URL trips secret scanners
+                                   "//www.imobiliare.ro/account/", "/api/", "/vanzare-apartamente?min-price=1",
+                                   "http://www.imobiliare.ro/robots.txt", "/robots.txt#test"])
+def test_raw_scope(value):
+    with pytest.raises(Failure):
+        public_url(value)
+
+
+def test_parsers(sample):
+    rows, metadata, version = search_page(sample["search"]["entry"])
+    row, detail_version = detail_page(sample["detail"]["entry"])
+    assert version == detail_version == "synthetic-v1"
+    assert rows[0]["id"] == row["id"] and metadata[:4] == (None, 1, 1, 1)
+    assert (row["price"], row["previous_price"], row["price_history"]) == (80000, 85000, None)
+    assert (row["price_per_m2"], row["price_per_m2_source"]) == (1600, "computed")
+    assert (row["latitude"], row["floor"], row["seller_type"]) == (47.123, 2, "private")
+    assert row["date_refreshed"] and row["photos"] and row["description"] and row["views"] == 9
+    assert "contactDetails" not in row["public_fields"]
+    assert row["public_fields"]["features"] == ["balcony"]
+
+
+def response(entry):
+    return entry["status"], {}, entry["body"].encode()
+
+
+def page_with(entry, nodes, page, last, total):
+    doc = {"version": "synthetic", "props": {"listings": {"data": nodes, "current_page": page,
+           "last_page": last, "total": total}}}
+    return {**entry, "body": f'<div data-page="{html.escape(json.dumps(doc), quote=True)}"></div>'}
+
+
+def test_search_and_csv(sample, capsys, monkeypatch):
+    requests = fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), response(sample["search"]["entry"]),
+                                       response(sample["detail"]["entry"])])
+    flags = ["--county", "Bihor", "--city", "Oradea", "--all-pages", "--seller", "private", "--floor", "2"]
+    data = invoke(["search", *flags, "--json"], capsys)["data"]
+    assert data["pages"] == 1 and data["site_total"] == 1 and data["complete"] and data["requests"] == 3
+    assert requests[1].full_url == sample["search"]["entry"]["source_url"]
+    assert len(data["items"]) == 1
+    assert cli.main(["search", *flags, "--format", "csv"]) == 0
+    output = capsys.readouterr().out
+    assert "previous_price" in output and "1600.0" in output
+    assert len(requests) == 3
+
+
+def test_paging_and_cursor(sample, capsys, monkeypatch):
+    entry = sample["search"]["entry"]
+    first = "/oferta/exemplu-1"
+    second = "/oferta/exemplu-2"
+    third = "/oferta/exemplu-3"
+    one = page_with(entry, [{"url": first}, {"url": second}], 1, 2, 3)
+    two = page_with(entry, [{"url": third}], 2, 2, 3)
+    requests = fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), response(one), response(two)])
+    result = invoke(["--json", "search", "--all-pages", "--limit", "1"], capsys)["data"]
+    assert result["next_cursor"] == "1:1"
+    rest = invoke(["--json", "search", "--all-pages", "--cursor", result["next_cursor"]], capsys)["data"]
+    assert [item["id"] for item in rest["items"]] == ["2", "3"]
+    assert rest["complete"] and rest["pages"] == 2 and rest["site_total"] == 3
+    assert requests[-1].full_url.endswith("?page=2")
+
+
+def test_empty_and_missing(sample, capsys, monkeypatch):
+    empty = page_with(sample["search"]["entry"], [], 1, 1, 0)
+    fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), response(empty), (404, {}, b"gone")])
+    assert invoke(["search", "--all-pages", "--json"], capsys)["outcome"] == "empty"
+    assert invoke(["detail", sample["detail"]["entry"]["source_url"], "--json"], capsys)["outcome"] == "not_found"
+
+
+def test_incomplete_snapshot_never_writes(sample, capsys, monkeypatch):
+    page = page_with(sample["search"]["entry"], [{"url": "/oferta/exemplu-1"}], 1, 2, 2)
+    fake_http(monkeypatch, [(200, {}, b"User-agent: *\nDisallow: /*page=*\n"), response(page)])
+    assert invoke(["history", "snapshot", "--json"], capsys)["exit_code"] == 5
+    assert not cli.history_path().exists()
+
+
+def test_history_observes_price_changes(sample, capsys):
+    db = cli.history_path()
+    row, _ = detail_page(sample["detail"]["entry"])
+    scope = scope_key(ORIGIN + "/vanzare-apartamente", dict.fromkeys(cli.FILTERS))
+    save_snapshot(db, scope, "2024-01-01", "2024-01-02", [row, {**row, "id": "2"}])
+    new = {**row, "price": 79000}
+    save_snapshot(db, scope, "2024-01-03", "2024-01-04", [new, {**row, "id": "3"}])
+    with pytest.raises(Failure, match="completed after"):
+        save_snapshot(db, scope, "2024-01-03", "2024-01-05", [])
+    assert sorted(item["change"] for item in compare(db, scope)["items"]) == ["new", "removed", "repriced"]
+    assert [item["price"] for item in observations(db, row["id"])] == [80000, 79000]
+    assert invoke(["diff", "--json"], capsys)["data"]["requests"] == 0
+    assert invoke(["history", "show", "--json", row["id"]], capsys)["data"]["requests"] == 0
+
+
+def test_example_config_and_environment_override(tmp_path, capsys, monkeypatch):
+    example = Path(__file__).resolve().parents[1] / "config.example"
+    config = tmp_path / "config" / "imobiliare" / "config"
+    config.parent.mkdir(parents=True)
+    shutil.copyfile(example, config)
+    assert invoke(["doctor", "--json"], capsys)["data"]["max_age"] == 900
+    config.write_text(config.read_text().replace("=900", "='42'"))
+    assert invoke(["doctor", "--json"], capsys)["data"]["max_age"] == 42
+    monkeypatch.setenv("IMOBILIARE_MAX_AGE", "123")
+    assert invoke(["doctor", "--json"], capsys)["data"]["max_age"] == 123
+
+
+def test_successful_snapshot(sample, capsys, monkeypatch):
+    requests = fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), response(sample["search"]["entry"]),
+                                       response(sample["detail"]["entry"])])
+    data = invoke(["--json", "history", "snapshot", "--details"], capsys)["data"]
+    assert data["snapshot_id"] == 1 and data["complete"] and data["requests"] == len(requests) == 3
+    result = invoke(["history", "show", data["items"][0]["id"], "--json"], capsys)
+    assert result["data"]["items"][0]["price"] == 80000
+
+
+def test_live_drift_uses_fresh_fixture_shape(sample, capsys, monkeypatch):
+    entry = sample["detail"]["entry"]
+    requests = fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), response(entry),
+                                       (200, {}, b"<html>unrecognised</html>")])
+    args = ["drift", "--live", "--url", entry["source_url"], "--json"]
+    result = invoke(args, capsys)
+    assert result["data"]["mode"] == "live"
+    assert result["data"]["checked"]["detail"]["web_version"] == "synthetic-v1"
+    assert invoke(args, capsys)["outcome"] == "drift"
+    assert len(requests) == 3
+
+
+def test_selftest_offline_and_live_block(capsys, monkeypatch):
+    requests = fake_http(monkeypatch, [(403, {}, b"no")])
+    assert cli.main(["selftest"]) == 0
+    assert "doctor               ok" in capsys.readouterr().out
+    assert requests == []
+    result = invoke(["selftest", "--live", "--json"], capsys)
+    statuses = {check["command"]: check["status"] for check in result["data"]["checks"]}
+    assert result["exit_code"] == 4
+    assert statuses["doctor --live"] == statuses["search"] == statuses["drift --live"] == "fail"
+    assert statuses["history snapshot"] == statuses["diff"] == "n.a."
+    assert len(requests) == result["data"]["requests"] == 1
+
+
+def test_selftest_live_replay_discovers_listing(sample, capsys, monkeypatch):
+    entry = sample["detail"]["entry"]
+    requests = fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), response(sample["search"]["entry"]),
+                                       response(entry), response(entry), response(entry)])
+    result = invoke(["selftest", "--live", "--json"], capsys)
+    assert result["exit_code"] == 0
+    assert [request.full_url for request in requests[2:]] == [entry["source_url"]] * 3
+    assert len(requests) == result["data"]["requests"] == 5
+    assert not cli.history_path().exists()
+
+
+def test_network_next_step_can_recover(capsys, monkeypatch):
+    with monkeypatch.context() as patch:
+        def disconnected(*args, **kwargs):
+            raise URLError("offline")
+        patch.setattr("urllib.request.OpenerDirector.open", disconnected)
+        result = invoke(["doctor", "--live", "--json"], capsys)
+    assert result["exit_code"] == 4 and result["outcome"] == "network"
+    assert result["error"]["next_step"] == "Check connectivity to Imobiliare.ro and retry the read once when it is available."
+    assert result["error"]["retryable"]
+    fake_http(monkeypatch, [(200, {}, b"User-agent: *\n")])
+    assert invoke(["doctor", "--live", "--json"], capsys)["ok"]
+
+
+def test_expired_cooldown_allows_retry(capsys, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr("imobiliare.client.time.time", lambda: 1000)
+        fake_http(patch, [(429, {"Retry-After": "120"}, b"no")])
+        args = ["doctor", "--live", "--json"]
+        assert invoke(args, capsys)["outcome"] == "blocked"
+    monkeypatch.setattr("imobiliare.client.time.time", lambda: 1120)
+    requests = fake_http(monkeypatch, [(200, {}, b"User-agent: *\n")])
+    assert invoke(args, capsys)["ok"]
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize(("body", "field"), [
+    (b'{"props":{"listings":{"data":null}}}', "search.results"),
+    (b'{"props":{"listings":{"data":[{"url":42}]}}}', "search.results[0].url"),
+])
+def test_search_reports_changed_field(body, field, capsys, monkeypatch):
+    fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), (200, {}, body)])
+    result = invoke(["search", "--fresh", "--limit", "1", "--json"], capsys)
+    assert result["exit_code"] == 4 and result["outcome"] == "drift"
+    assert result["error"]["message"].startswith("imobiliare search:")
+    assert field in result["error"]["message"]
+    assert result["error"]["next_step"] == "Report the named field and public route for a parser update."
+
+
+def test_transport_paces_requests_across_clients(monkeypatch):
+    now = [1000]
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr("imobiliare.client.time.time", lambda: now[0])
+    monkeypatch.setattr("imobiliare.client.time.sleep", sleep)
+    requests = fake_http(monkeypatch, [(200, {}, b"User-agent: *\nCrawl-delay: 12\n"),
+                                       (200, {}, b"User-agent: *\n"),
+                                       (200, {}, b"User-agent: *\n")])
+    client = Client(0)
+    client.robots(fresh=True)
+    client.robots(fresh=True)
+    Client(0).robots(fresh=True)
+    assert len(requests) == 3
+    assert sleeps == [0, 12, 10]
+
+
+def test_detail_reports_wrong_identity(sample, capsys, monkeypatch):
+    fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), response(sample["detail"]["entry"])])
+    result = invoke(["detail", "/oferta/example-42", "--json"], capsys)
+    assert result["exit_code"] == 4 and result["outcome"] == "drift"
+    assert "imobiliare detail: Required field detail.listing" in result["error"]["message"]
+
+
+def test_live_drift_optional_listing_fields_warn(sample, capsys, monkeypatch):
+    entry = sample["detail"]["entry"]
+    body = b'{"props":{"listing":{"id":100000001,"title":null,"price":[],"photos":[],"extra":true}}}'
+    fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), (200, {}, body)])
+    result = invoke(["drift", "--live", "--url", entry["source_url"], "--json"], capsys)
+    assert result["exit_code"] == 0
+    for field in ("title", "price", "photos", "currency"):
+        assert f"detail.listing.{field}" in result["data"]["warnings"]
+    assert "detail.listing.extra" not in result["data"]["warnings"]
+
+
+@pytest.mark.parametrize(("command", "field", "change"), [
+    ("search", "search.results", "remove"),
+    ("search", "search.results", "type"),
+    ("search", "search.results[0].url", "remove"),
+    ("search", "search.results[0].url", "type"),
+    ("detail", "detail.listing", "remove"),
+    ("detail", "detail.listing", "type"),
+    ("detail", "detail.listing", "identity-remove"),
+    ("detail", "detail.listing", "identity-type"),
+])
+def test_required_structure_in_synthetic_responses(command, field, change, capsys, monkeypatch):
+    def get(client, url, **kwargs):
+        client.requests += 1
+        return {"source_url": url, "retrieved_utc": "2024-03-01T00:00:00Z",
+                "status": 200, "body": json.dumps(doc)}
+
+    monkeypatch.setattr(Client, "get", get)
+    for index in range(20):
+        listing_id = 200000001 + index
+        url = f"/oferta/example-{listing_id}"
+        listing = {"url": url, "title": f"Apartment {index}", "price": 100000 + index}
+        if field.endswith(".url") or change.startswith("identity-"):
+            if change.endswith("remove"):
+                del listing["url"]
+            else:
+                listing["url"] = {"url": url}
+        doc = {"listings": [listing]} if command == "search" else {"listing": listing}
+        key = next(iter(doc))
+        if field in ("search.results", "detail.listing"):
+            if change == "remove":
+                del doc[key]
+            elif change == "type":
+                doc[key] = "unexpected"
+        result = invoke(["--json", command, *([url] if command == "detail" else [])], capsys)
+        assert (result["exit_code"], result["outcome"]) == (4, "drift")
+        assert result["data"] == {"requests": 1, "command": command, "field": field}
+
+
+@pytest.mark.parametrize("value", [None, "", [], {"unexpected": 42}])
+def test_optional_fields_preserve_search_detail_and_snapshot(value, sample, capsys, monkeypatch):
+    entry = sample["detail"]["entry"]
+    listing = {"url": entry["source_url"], "title": value, "currency": value, "price": value,
+               "photos": value, "extra": {"attribute": 1}}
+    robots = (200, {}, b"User-agent: *\n")
+    search = (200, {}, json.dumps({"listings": [listing], "total": 1}).encode())
+    detail = (200, {}, json.dumps({"listing": listing}).encode())
+    fake_http(monkeypatch, [robots, search, detail, search])
+    for args, prefix in [
+        (["search"], "search.results[]"),
+        (["detail", entry["source_url"]], "detail.listing"),
+        (["history", "snapshot"], "search.results[]"),
+    ]:
+        data = invoke(["--json", *args], capsys)["data"]
+        assert data["items"][0]["public_fields"]["extra"] == {"attribute": 1}
+        for field in ("title", "currency", "price", "photos"):
+            assert f"{prefix}.{field}" in data["warnings"]
+        assert f"{prefix}.extra" not in data["warnings"]
+
+
+@pytest.mark.parametrize(("bad_search", "command", "field"), [
+    (True, "search", "search.results"),
+    (False, "detail", "detail.listing"),
+    (False, "drift --live", "detail.listing"),
+])
+def test_selftest_drift_identifies_command_and_field(bad_search, command, field, sample, capsys, monkeypatch):
+    search = response(sample["search"]["entry"])
+    detail = response(sample["detail"]["entry"])
+    unknown = (200, {}, b'{"props":{}}')
+    replies = [unknown] if bad_search else [search, unknown if command == "detail" else detail, detail,
+                                           unknown if command == "drift --live" else detail]
+    fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), *replies])
+    result = invoke(["--json", "selftest", "--live"], capsys)
+    assert result["exit_code"] == 4
+    row = next(row for row in result["data"]["checks"] if row["command"] == command)
+    assert row["status"] == "fail" and row["field"] == field
+    assert field in row["reason"]
+
+
+def test_offline_drift_envelope_describes_both_fixture_paths(sample, capsys):
+    result = invoke(["drift", "--json"], capsys)
+    data = result["data"]
+    assert set(data) == {"mode", "checked", "endpoints", "warnings", "requests"}
+    assert data["mode"] == "synthetic" and data["requests"] == 0
+    required = {"search": ["search.results", "search.results[].url"], "detail": ["detail.listing"]}
+    assert data["checked"] == {
+        kind: {
+            "required_fields": required[kind],
+            "web_version": "synthetic-v1",
+            "source_url": value["entry"]["source_url"],
+            "retrieved_utc": "2024-04-01T00:00:00Z",
+        }
+        for kind, value in sample.items()
+    }
+    assert data["endpoints"] == resource("endpoints.json")
+    assert "search.results[].price" in data["warnings"]
+    assert "detail.listing.previous_price" not in data["warnings"]
+
+
+def test_live_drift_accepts_empty_search_and_rejects_robots(capsys, monkeypatch):
+    requests = fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"),
+                                       (200, {}, b'{"listings":[],"total":0,"next_page_url":null}')])
+    robots = invoke(["--json", "drift", "--live", "--url", "/robots.txt"], capsys)
+    assert (robots["exit_code"], robots["outcome"], robots["error"]["code"]) == (2, "usage", "usage")
+    assert robots["data"]["requests"] == 0
+    assert robots["error"]["message"] == "Choose a search or detail URL for drift"
+    result = invoke(["--json", "drift", "--live"], capsys)
+    data = result["data"]
+    assert result["exit_code"] == 0 and data["mode"] == "live"
+    assert data["checked"] == {"search": {
+        "required_fields": ["search.results", "search.results[].url"],
+        "web_version": None,
+        "source_url": ORIGIN + "/vanzare-apartamente",
+        "retrieved_utc": data["checked"]["search"]["retrieved_utc"],
+    }}
+    assert data["warnings"] == ["search.pagination.current", "search.pagination.last", "search.pagination.next"]
+    assert len(requests) == 2

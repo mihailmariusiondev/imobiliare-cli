@@ -1,0 +1,321 @@
+"""Command-line contract and export formatting."""
+import argparse
+import csv
+from importlib.metadata import version
+import json
+import math
+import re
+import sqlite3
+import sys
+
+from .client import Client, Failure, config_path, max_age, parse_age, public_url, stamp
+from .drift import drift
+from .history import compare, history_path, observations, save_snapshot, scope_key
+from .site import Page, ResponseDrift, ROW_FIELDS, detail_page, sanitized, search, search_url
+
+FILTERS = ("min_price", "max_price", "rooms", "min_surface", "max_surface", "floor", "seller", "currency")
+NEXT = {
+    1: "Check the local paths in imobiliare doctor --json.",
+    2: "Run imobiliare --help or the subcommand's --help.",
+    3: "This tool only uses anonymous public reads.",
+    4: "Check the route and imobiliare drift before relying on results.",
+    5: "Inspect robots rules and the cooldown in imobiliare doctor --json.",
+}
+ERROR_NEXT = {
+    "blocked": "Wait until the indicated cooldown expires before retrying the read.",
+    "cooldown": "Wait until the indicated cooldown expires before retrying the read.",
+    "drift": "Report the named field and public route for a parser update.",
+    "network": "Check connectivity to Imobiliare.ro and retry the read once when it is available.",
+    "robots_disallowed": "Choose a public route allowed by robots.txt.",
+    "selftest_failed": "Inspect the failing checks, then rerun selftest after their causes are resolved.",
+}
+
+
+class Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, allow_abbrev=False, **kwargs)
+
+    def error(self, message):
+        raise Failure(2, "usage", message)
+
+
+def adjacent_options(parser):
+    parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                        help="print one versioned JSON envelope")
+
+
+def add_export(parser):
+    parser.add_argument("--format", choices=["jsonl", "csv"], help="export rows on stdout")
+
+
+def add_query(parser):
+    parser.add_argument("--transaction", choices=["sale", "rent"], default="sale")
+    parser.add_argument("--category", choices=["apartments", "houses", "land"], default="apartments")
+    parser.add_argument("--county", help="Romanian county name or slug")
+    parser.add_argument("--city", help="Romanian city name or slug")
+    for key in ("min-price", "max-price", "min-surface", "max-surface"):
+        parser.add_argument("--" + key, type=float, help=key.replace("-", " "))
+    parser.add_argument("--rooms", type=int, help="exact room count")
+    parser.add_argument("--floor", type=int, help="exact floor, zero for ground")
+    parser.add_argument("--seller", choices=["private", "agency"], help="seller type")
+    parser.add_argument("--currency", type=str.upper, choices=["EUR", "RON"], help="price currency")
+
+
+def add_cache(parser):
+    parser.add_argument("--fresh", action="store_true", help="ignore cached HTTP responses")
+    parser.add_argument("--max-age", type=parse_age, help="maximum cache age in seconds")
+
+
+def cursor(value):
+    if not re.fullmatch(r"[1-9][0-9]{0,8}(?::[1-9][0-9]{0,8})?", value):
+        raise argparse.ArgumentTypeError("expected the next_cursor returned by search")
+    page, _, offset = value.partition(":")
+    return int(page), int(offset or 0)
+
+
+def make_parser():
+    root = Parser(prog="imobiliare", description="Read public Imobiliare.ro listings.")
+    adjacent_options(root)
+    commands = root.add_subparsers(dest="command", required=True)
+
+    def command(name, description):
+        sub = commands.add_parser(name, help=description, description=description)
+        adjacent_options(sub)
+        return sub
+
+    for name, description in (
+        ("doctor", "inspect local configuration, paths, cooldown and robots status"),
+        ("drift", "check packaged shapes or one live search or detail page"),
+        ("selftest", "check read commands offline or on public pages"),
+    ):
+        sub = command(name, description)
+        sub.add_argument("--live", action="store_true", help="perform a small live read")
+        if name == "drift":
+            sub.add_argument("--url", help="search or detail URL for --live")
+    sub = command("search", "search listings with local filters")
+    add_query(sub)
+    add_cache(sub)
+    add_export(sub)
+    sub.add_argument("--limit", type=int, help="cap rows, default 50 without --all-pages")
+    sub.add_argument("--cursor", type=cursor, default=(1, 0), help="resume at a returned next_cursor")
+    sub.add_argument("--all-pages", action="store_true", help="follow allowed pages to the end")
+    sub.add_argument("--details", action="store_true", help="fetch detail for each listing")
+    sub = command("detail", "read one listing by its public URL")
+    sub.add_argument("url")
+    add_cache(sub)
+    add_export(sub)
+    sub = command("raw", "GET a public route and inspect its redacted page payload")
+    sub.add_argument("url")
+    add_cache(sub)
+    sub = command("history", "work with local listing observations")
+    history = sub.add_subparsers(dest="history_command")
+    for name, description in (("snapshot", "observe one complete search and save it locally"),
+                              ("show", "read the local observation series for one listing ID")):
+        cmd = history.add_parser(name, help=description, description=description)
+        adjacent_options(cmd)
+        add_export(cmd)
+        if name == "snapshot":
+            add_query(cmd)
+            cmd.add_argument("--details", action="store_true", help="make extra listing reads to include detail fields in SQLite")
+        else:
+            cmd.add_argument("id", help="listing ID")
+    sub = command("diff", "compare the latest two snapshots of the same search")
+    add_query(sub)
+    add_export(sub)
+    return root
+
+
+def query_filters(options):
+    filters = {key: getattr(options, key) for key in FILTERS}
+    for key, value in filters.items():
+        if key.startswith(("min_", "max_")) and value is not None and (not math.isfinite(value) or value < 0):
+            raise Failure(2, "usage", "price and surface bounds must be finite and nonnegative")
+    for key in ("price", "surface"):
+        low, high = filters["min_" + key], filters["max_" + key]
+        if low is not None and high is not None and low > high:
+            raise Failure(2, "usage", f"minimum {key} exceeds maximum")
+    if filters["rooms"] is not None and filters["rooms"] < 1:
+        raise Failure(2, "usage", "rooms must be positive")
+    return filters
+
+
+def run(options, client):
+    command = options.command
+    database = history_path()
+    if command == "selftest":
+        data = selftest(client, options.live)
+        return data, "selftest_failed" if any(row["status"] == "fail" for row in data["checks"]) else "ok"
+    if command == "doctor":
+        if options.live:
+            client.robots(fresh=True)
+        return {**client.diagnostics(), "version": version("imobiliare-cli"), "config": str(config_path()),
+                "config_names": ["IMOBILIARE_MAX_AGE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
+                                 "XDG_STATE_HOME", "XDG_DATA_HOME"],
+                "history": str(database), "requests": client.requests}, "ok"
+    if command == "drift":
+        if options.url and not options.live:
+            raise Failure(2, "usage", "--url requires --live")
+        data = drift(client, (options.url or "/vanzare-apartamente") if options.live else None)
+        return {**data, "requests": client.requests}, "ok"
+    if command in {"raw", "detail"}:
+        url = public_url(options.url, detail=command == "detail")
+        entry = client.get(url, fresh=options.fresh)
+        data = {key: entry[key] for key in ("source_url", "retrieved_utc", "status")}
+        data["requests"] = client.requests
+        if entry["status"] in (404, 410) and command == "detail":
+            return {**data, "items": []}, "not_found"
+        if command == "detail":
+            warnings = set()
+            row, web_version = detail_page(entry, warnings=warnings)
+            return {**data, "items": [row], "web_version": web_version, "warnings": sorted(warnings)}, "ok"
+        if url.endswith("/robots.txt"):
+            return {**data, "robots": entry["body"]}, "ok"
+        if entry["status"] in (404, 410):
+            return data, "not_found"
+        page = Page(entry)
+        return {**data, "web_version": page.version, "props": sanitized(page.props),
+                "jsonld": sanitized(page.jsonld)}, "ok"
+    if command == "history" and options.history_command is None:
+        raise Failure(2, "usage", "choose history snapshot or history show")
+    if command == "history" and options.history_command == "show":
+        if not re.fullmatch(r"[0-9]+", options.id):
+            raise Failure(2, "usage", "expected a numeric listing ID")
+        items = observations(database, options.id)
+        return {"items": items, "requests": 0}, "ok" if items else "not_found"
+    filters = query_filters(options)
+    scope = scope_key(search_url(options), filters)
+    if command == "diff":
+        data = compare(database, scope)
+        if data is None:
+            return {"items": [], "reason": "Two snapshots of this search are required", "requests": 0}, "not_found"
+        return {**data, "requests": 0}, "ok" if data["items"] else "empty"
+    snapshot = command == "history"
+    if command == "search":
+        if options.limit is not None and options.limit < 1:
+            raise Failure(2, "usage", "limit must be positive")
+        if not options.all_pages and options.limit is None:
+            options.limit = 50
+    started = stamp()
+    data = search(client, options, filters, snapshot=snapshot)
+    if snapshot:
+        data["snapshot_id"] = save_snapshot(database, scope, started, stamp(), data["items"])
+    data["requests"] = client.requests
+    return data, "ok" if data["items"] else "empty" if data["complete"] else "partial"
+
+
+def selftest(client, live):
+    checks = []
+    failure = None
+    parser = make_parser()
+
+    def check(name, *args, web=False, skip=None):
+        nonlocal failure
+        if web and not live:
+            skip = "requires a live public read"
+        if web and failure:
+            checks.append({"command": name, "status": "fail", "reason": f"stopped after {failure}"})
+            return {}
+        if skip:
+            checks.append({"command": name, "status": "n.a.", "reason": skip})
+            return {}
+        try:
+            data, outcome = run(parser.parse_args(args), client)
+        except Failure as exc:
+            if web and exc.status == 5:
+                failure = str(exc)
+            row = {"command": name, "status": "fail", "reason": f"{exc.code}: {exc}"}
+            if isinstance(exc, ResponseDrift):
+                row["field"] = exc.field
+            checks.append(row)
+            return {}
+        if outcome == "not_found" and not web:
+            status, reason = "n.a.", data.get("reason", "No local observations for this listing.")
+        elif web and outcome in {"not_found", "partial"}:
+            status, reason = "fail", outcome
+        else:
+            status, reason = "ok", outcome
+        checks.append({"command": name, "status": status, "reason": reason})
+        return data
+
+    check("doctor", "doctor")
+    check("drift", "drift")
+    check("doctor --live", "doctor", "--live", web=True)
+    result = check("search", "search", "--fresh", "--limit", "1", web=True)
+    item = next(iter(result.get("items", [])), {})
+    url = item.get("source_url", "")
+    missing = None if url else "no listing URL from search"
+    check("detail", "detail", "--fresh", url, web=True, skip=missing)
+    check("raw", "raw", "--fresh", url, web=True, skip=missing)
+    check("drift --live", "drift", "--live", "--url", url, web=True, skip=missing)
+    check("history snapshot", "history", "snapshot", skip="creates local observations")
+    check("history show", "history", "show", item.get("id", ""), skip=missing)
+    check("diff", "diff")
+    return {"mode": "live" if live else "offline", "checks": checks, "requests": client.requests}
+
+
+def export_rows(rows, output_format, options):
+    if output_format == "jsonl":
+        for row in rows:
+            print(json.dumps(row, ensure_ascii=False))
+        return
+    names = ROW_FIELDS
+    if options.command == "diff":
+        names = ("id", "change", "source_url", "retrieved_utc", "before", "after")
+    if options.command == "history" and options.history_command == "show":
+        names = ("snapshot_id", "observed_utc", *ROW_FIELDS)
+    writer = csv.DictWriter(sys.stdout, fieldnames=names)
+    writer.writeheader()
+    for row in rows:
+        writer.writerow({key: json.dumps(value, ensure_ascii=False) if isinstance(value, (list, dict))
+                         else value for key, value in row.items()})
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    machine = "--json" in argv
+    client = None
+    parsed = None
+    try:
+        parsed = make_parser().parse_args(argv)
+        output_format = getattr(parsed, "format", None)
+        if machine and output_format:
+            raise Failure(2, "usage", "choose either --json or --format")
+        age = getattr(parsed, "max_age", None)
+        client = Client(max_age() if age is None else age)
+        data, outcome = run(parsed, client)
+        error, status = None, 0
+        if outcome == "selftest_failed":
+            status = 4
+            error = {"code": outcome, "message": "One or more selftest checks failed.", "retryable": False,
+                     "write_happened": False, "next_step": ERROR_NEXT[outcome]}
+    except Failure as exc:
+        status, outcome = exc.status, exc.code
+        data = {"requests": client.requests if client else 0}
+        message = str(exc)
+        if isinstance(exc, ResponseDrift):
+            command = parsed.command
+            if command == "history":
+                command += f" {parsed.history_command}"
+            data.update(command=command, field=exc.field)
+            message = f"imobiliare {command}: {message}"
+        error = {"code": exc.code, "message": message, "retryable": exc.retryable,
+                 "write_happened": False, "next_step": ERROR_NEXT.get(exc.code, NEXT[status])}
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        status, outcome = 1, "local_failure"
+        data = {"requests": client.requests if client else 0}
+        error = {"code": outcome, "message": f"Local state or output error ({type(exc).__name__})",
+                 "retryable": False, "write_happened": False, "next_step": NEXT[status]}
+    if machine:
+        print(json.dumps({"schema_version": 2, "ok": status == 0, "outcome": outcome,
+                          "exit_code": status, "data": data, "error": error}, ensure_ascii=False))
+    elif parsed and parsed.command == "selftest" and "checks" in data:
+        print(f"{'COMMAND':20} {'STATUS':6} REASON")
+        for row in data["checks"]:
+            print(f"{row['command']:20} {row['status']:6} {row['reason']}")
+    elif error:
+        print(error["message"], file=sys.stderr)
+    elif output_format:
+        export_rows(data["items"], output_format, parsed)
+    else:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    return status

@@ -1,0 +1,5 @@
+[
+  {"method":"GET","host":"www.imobiliare.ro","path":"/robots.txt","auth":"none","request":[],"response":["robots exclusion rules"],"status":"observed","evidence":"Direct HTTP 200. Wildcards deny API and filtered queries, with exact exceptions for search pages 2 through 10."},
+  {"method":"GET","host":"www.imobiliare.ro","path":"/{vanzare|inchirieri}-{category}[/{county}[/{city}]]","auth":"none","request":["page"],"response":["Inertia bootstrap","public listing URLs","pagination metadata"],"status":"blocked","evidence":"Public category links in portal terms. Historical actor output corroborates county/city and listing URL patterns. The independent direct page probe encountered HTTP 403 DataDome."},
+  {"method":"GET","host":"www.imobiliare.ro","path":"/oferta/{slug}-{id}","auth":"none","request":[],"response":["listing public fields","Inertia bootstrap","JSON-LD"],"status":"unverified","evidence":"Historical actor rows report source URLs and detail fields. No first-party detail response was available for schema confirmation."}
+]

@@ -1,0 +1,479 @@
+"""Parse public listing transport. Supported adapter shapes are checked before use."""
+import html
+from html.parser import HTMLParser
+import json
+import math
+import re
+import unicodedata
+from urllib.parse import urljoin
+
+from .client import Failure, ORIGIN, public_url
+
+CATEGORIES = {"apartments": "apartamente", "houses": "case-vile", "land": "terenuri"}
+TRANSACTIONS = {"sale": "vanzare", "rent": "inchirieri"}
+ALIASES = {
+    "title": ("title", "name"),
+    "listing_code": ("listing_code", "code", "reference"),
+    "price": ("price.amount", "price.value", "price", "offers.price", "amount"),
+    "currency": ("currency", "price.currency", "priceCurrency", "offers.priceCurrency"),
+    "price_per_m2": ("price_per_m2", "price_per_sqm", "pricePerSqm", "pricePerMeter"),
+    "price_period": ("price_period", "pricePeriod", "price.period"),
+    "previous_price": ("previous_price", "previousPrice", "price.previousPrice", "oldPrice", "price.old"),
+    "price_history": ("price_history", "priceHistory", "price.history"),
+    "usable_m2": ("usable_m2", "usable_surface_m2", "usableSurface", "usableArea", "floorSize.value", "surface_m2"),
+    "built_m2": ("built_m2", "built_surface_m2", "builtSurface", "builtArea"),
+    "land_m2": ("land_m2", "land_area_m2", "landArea"),
+    "rooms": ("rooms", "roomCount", "numberOfRooms"),
+    "floor": ("floor", "floorLevel"),
+    "total_floors": ("total_floors", "totalFloors", "numberOfFloors"),
+    "year_built": ("year_built", "yearBuilt", "constructionYear"),
+    "county": ("county.name", "county", "location.county.name", "location.county", "address.addressRegion"),
+    "city": ("city.name", "city", "location.city.name", "location.city", "address.addressLocality"),
+    "neighbourhood": ("neighbourhood", "neighborhood", "zone", "area", "location.zone.name", "location.area"),
+    "address": ("street_address", "streetAddress", "address.streetAddress", "location.address", "address"),
+    "latitude": ("latitude", "lat", "geo.latitude", "location.latitude", "location.lat"),
+    "longitude": ("longitude", "lng", "lon", "geo.longitude", "location.longitude", "location.lng"),
+    "seller_type": ("seller_type", "sellerType", "advertiserType", "agency_business_type"),
+    "date_created": ("date_created", "createdAt", "created_at", "dateCreated"),
+    "date_published": ("date_published", "publishedAt", "published_at", "datePublished"),
+    "date_refreshed": ("date_refreshed", "refreshedAt", "refreshed_at", "republishedAt", "republished_at"),
+    "date_modified": ("date_modified", "modifiedAt", "updated_at", "dateModified"),
+    "views": ("views", "view_count", "viewCount"),
+    "photos": ("photos", "images", "image"),
+    "description": ("description",),
+}
+ROW_FIELDS = ("id", "source_url", "retrieved_utc", *ALIASES, "price_per_m2_source", "public_fields")
+NUMERIC = {"price", "previous_price", "price_per_m2", "usable_m2", "built_m2", "land_m2",
+           "rooms", "floor", "total_floors", "year_built", "latitude", "longitude", "views"}
+LIST_KEYS = ("listings", "ads", "adverts", "offers", "properties", "results", "searchResults")
+SENSITIVE = re.compile(
+    r"token|secret|password|csrf|cookie|session|authorization|e-?mail|phone|contact|account|^user$|^agent$|"
+    r"^owner$|^agency$|credential|api.?key|^auth$|^viewer$|^errors$|tracking|analytics|captcha|bearer", re.I
+)
+
+
+class ResponseDrift(Failure):
+    def __init__(self, field, problem):
+        super().__init__(4, "drift", f"Required field {field} {problem}")
+        self.field = field
+
+
+class Page(HTMLParser):
+    def __init__(self, entry):
+        super().__init__(convert_charrefs=True)
+        self.url = entry["source_url"]
+        self.utc = entry["retrieved_utc"]
+        self.payload = None
+        self.jsonld = []
+        self.links = []
+        self.script = None
+        self.parts = []
+        body = entry["body"]
+        if body.lstrip().startswith("{"):
+            self.payload = load_json(body)
+        else:
+            self.feed(body)
+            self.close()
+        if isinstance(self.payload, dict) and "props" in self.payload:
+            self.props = self.payload["props"]
+            if isinstance(self.props, dict):
+                self.props = self.props.get("pageProps", self.props)
+        else:
+            self.props = self.payload
+
+    def handle_starttag(self, tag, items):
+        attr = dict(items)
+        if tag in ("a", "link") and attr.get("href"):
+            self.links.append((attr["href"], (attr.get("rel") or "").lower().split()))
+        if attr.get("data-page") and self.payload is None:
+            self.payload = load_json(attr["data-page"])
+        if tag == "script":
+            if attr.get("id") == "__NEXT_DATA__" or attr.get("type") == "application/ld+json":
+                self.script = "next" if attr.get("id") == "__NEXT_DATA__" else "ld"
+                self.parts = []
+
+    def handle_data(self, data):
+        if self.script:
+            self.parts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "script" and self.script:
+            value = load_json("".join(self.parts))
+            if self.script == "next" and self.payload is None:
+                self.payload = value
+            if self.script == "ld" and value is not None:
+                self.jsonld.append(value)
+            self.script = None
+
+    @property
+    def version(self):
+        if isinstance(self.payload, dict):
+            return self.payload.get("version") or self.payload.get("buildId")
+        return None
+
+
+def load_json(value):
+    try:
+        return json.loads(value)
+    except ValueError:
+        return None
+
+
+def sanitized(value):
+    if isinstance(value, dict):
+        return {key: sanitized(item) for key, item in value.items() if not SENSITIVE.search(key)}
+    if isinstance(value, list):
+        return [sanitized(item) for item in value]
+    return value
+
+
+def dig(data, path):
+    for part in path.split("."):
+        if not isinstance(data, dict):
+            return None
+        data = data.get(part)
+    return data
+
+
+def number(value, *, thousands=False):
+    if type(value) is int:
+        return value
+    if type(value) is float:
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        value = re.sub(r"\s+", "", value).replace("€", "").replace("m²", "")
+        if "," in value:
+            value = value.replace(".", "").replace(",", ".") if value.rfind(",") > value.rfind(".") else value.replace(",", "")
+        elif thousands and re.fullmatch(r"-?\d{1,3}(\.\d{3})+", value):
+            value = value.replace(".", "")
+        if re.fullmatch(r"-?\d+(\.\d+)?", value):
+            try:
+                result = float(value) if "." in value else int(value)
+                return result if math.isfinite(result) else None
+            except (ValueError, OverflowError):
+                return None
+    return None
+
+
+def first(data, aliases, validate=lambda value: value):
+    for key in aliases:
+        value = validate(dig(data, key))
+        if value is not None and value != "":
+            return value
+    return None
+
+
+def string(value):
+    return value if isinstance(value, str) else None
+
+
+def floor_number(value):
+    if isinstance(value, str):
+        if value.casefold().strip() == "parter":
+            return 0
+        match = re.fullmatch(r"(?:etaj\s+)?(-?\d+)(?:\s*/\s*\d+)?", value.strip(), re.I)
+        if match:
+            try:
+                return int(match[1])
+            except ValueError:
+                return None
+    return number(value)
+
+
+def photo_urls(value):
+    if value is None:
+        return None
+    photos = value if isinstance(value, list) else [value]
+    urls = []
+    for photo in photos:
+        url = first(photo, ("url", "src", "contentUrl", "original")) if isinstance(photo, dict) else photo
+        if isinstance(url, str) and url.startswith(("https://", "http://")) and url not in urls:
+            urls.append(url)
+    return urls
+
+
+def listing_url(value):
+    if isinstance(value, str):
+        try:
+            return public_url(value, detail=True)
+        except Failure:
+            pass
+    return None
+
+
+def entity_url(node):
+    return first(node, ("url", "href", "canonicalUrl", "permalink", "link", "item.url", "item.@id"),
+                 listing_url)
+
+
+def listing_id(url):
+    return url.rsplit("-", 1)[-1]
+
+
+def listing_row(node, url, utc):
+    row = {"id": listing_id(url), "source_url": url, "retrieved_utc": utc}
+    for key, aliases in ALIASES.items():
+        if key == "floor":
+            validate = floor_number
+        elif key in {"price", "previous_price"}:
+            def validate(value):
+                return number(value, thousands=True)
+        elif key in NUMERIC:
+            validate = number
+        elif key == "photos":
+            validate = photo_urls
+        elif key == "price_history":
+            def validate(value):
+                return sanitized(value) if isinstance(value, list) else None
+        else:
+            validate = string
+        row[key] = first(node, aliases, validate)
+    row["price_per_m2_source"] = "published" if row["price_per_m2"] is not None else None
+    area = row["usable_m2"] or row["land_m2"]
+    if row["price_per_m2"] is None and row["price"] is not None and area and area > 0:
+        row["price_per_m2"] = round(row["price"] / area, 2)
+        row["price_per_m2_source"] = "computed"
+    seller = (row["seller_type"] or "").casefold()
+    if seller in {"individual", "private", "c2c", "owner", "particular", "proprietar"} or node.get("is_private_seller") is True:
+        row["seller_type"] = "private"
+    elif seller in {"agency", "agentie", "agenție", "agent", "business", "b2c"}:
+        row["seller_type"] = "agency"
+    if row["description"]:
+        row["description"] = html.unescape(row["description"])
+    row["public_fields"] = sanitized(node)
+    return row
+
+
+def objects(values):
+    """Traverse JSON-LD containers and their top-level graph, not recommendations."""
+    for value in values:
+        if isinstance(value, list):
+            yield from objects(value)
+        elif isinstance(value, dict):
+            yield value
+            yield from objects(value.get("@graph", []))
+
+
+def pagination(containers, page, warnings):
+    meta = {}
+    nested = [dig(node, key) for node in containers for key in ("pagination", "meta")]
+    for node in [*containers, *nested]:
+        if not isinstance(node, dict):
+            continue
+        for name, aliases, validate in (
+            ("total", ("total", "totalCount", "totalResults", "numberOfItems"), number),
+            ("last", ("last_page", "lastPage", "totalPages", "pageCount"), number),
+            ("current", ("current_page", "currentPage"), number),
+            ("next", ("next_page_url", "nextPageUrl", "nextUrl"), string),
+            ("has_next", ("hasMorePages", "hasNextPage"), lambda value: value if isinstance(value, bool) else None),
+        ):
+            value = first(node, aliases, validate)
+            if value is not None:
+                meta.setdefault(name, value)
+        if "next_page_url" in node and node["next_page_url"] is None:
+            meta.setdefault("has_next", False)
+        links = node.get("links")
+        if isinstance(links, dict) and "next" in links:
+            link = links["next"]
+            if isinstance(link, str):
+                meta.setdefault("has_next", bool(link))
+                if link:
+                    meta.setdefault("next", link)
+            elif link is None or link is False:
+                meta.setdefault("has_next", False)
+    next_link = next((url for url, rel in page.links if "next" in rel), meta.get("next"))
+    fields = {"next": next_link, "total": meta.get("total"), "last": meta.get("last"),
+              "current": meta.get("current"), "has_next": meta.get("has_next")}
+    warn_optional(fields, "search.pagination", warnings)
+    return tuple(fields.values())
+
+
+def warn_optional(fields, prefix, warnings):
+    if warnings is not None:
+        for field, value in fields.items():
+            if value is None or value == "" or value == []:
+                warnings.add(f"{prefix}.{field}")
+
+
+def search_page(entry, *, warnings=None):
+    page = Page(entry)
+    props = page.props if isinstance(page.props, dict) else {}
+    containers = [props]
+    payload_rows = None
+    for root in (props, dig(props, "search"), dig(props, "data")):
+        if not isinstance(root, dict):
+            continue
+        if root is not props:
+            containers.append(root)
+        for key in LIST_KEYS:
+            value = root.get(key)
+            if isinstance(value, dict):
+                rows = first(value, ("data", "items", *LIST_KEYS))
+                if isinstance(rows, list):
+                    containers.insert(0, value)
+                    payload_rows = rows
+                    break
+            if isinstance(value, list):
+                payload_rows = value
+                break
+        if payload_rows is not None:
+            break
+    if payload_rows is None:
+        for node in objects(page.jsonld):
+            if node.get("@type") == "ItemList" and isinstance(node.get("itemListElement"), list):
+                containers.insert(0, node)
+                payload_rows = node["itemListElement"]
+                break
+    if payload_rows is None:
+        raise ResponseDrift("search.results", "is missing or is not an array")
+    rows = []
+    for index, node in enumerate(payload_rows):
+        if not isinstance(node, dict) or not (url := entity_url(node)):
+            raise ResponseDrift(f"search.results[{index}].url", "is missing or invalid")
+        item = node.get("item")
+        row = listing_row(item if isinstance(item, dict) else node, url, page.utc)
+        warn_optional({field: row[field] for field in ALIASES}, "search.results[]", warnings)
+        rows.append(row)
+    return rows, pagination(containers, page, warnings), page.version
+
+
+def detail_page(entry, *, warnings=None):
+    page = Page(entry)
+    expected = listing_id(page.url)
+    props = page.props if isinstance(page.props, dict) else {}
+    detail_nodes = [dig(props, key) for key in ("listing", "ad", "advert", "property", "offer",
+                                              "data.listing", "data.ad", "data.property")]
+    row = None
+    for index, node in enumerate((*detail_nodes, *objects(page.jsonld))):
+        if not isinstance(node, dict):
+            continue
+        url = entity_url(node)
+        node_id = first(node, ("id", "listing_id", "listingId", "propertyID", "identifier"))
+        if (url and listing_id(url) == expected) or (not url and str(node_id) == expected):
+            parsed = listing_row(node, page.url, page.utc)
+            if parsed["title"] or parsed["description"] or parsed["price"] is not None:
+                row = parsed
+                break
+            # A bare JSON-LD reference can point to the page without describing a listing.
+            if row is None and index < len(detail_nodes):
+                row = parsed
+    if row is None:
+        raise ResponseDrift("detail.listing", "is missing or does not identify the requested listing")
+    warn_optional({field: row[field] for field in ALIASES}, "detail.listing", warnings)
+    return row, page.version
+
+
+def slug(value):
+    ascii_value = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode().lower()
+    result = re.sub(r"[^a-z0-9]+", "-", ascii_value).strip("-")
+    if not result:
+        raise Failure(2, "usage", "county and city must contain letters or digits")
+    return result
+
+
+def search_url(options):
+    path = f"/{TRANSACTIONS[options.transaction]}-{CATEGORIES[options.category]}"
+    if options.county:
+        county = slug(options.county)
+        path += "/" + (county if county.startswith("judetul-") else "judetul-" + county)
+    if options.city:
+        path += "/" + slug(options.city)
+    return ORIGIN + path
+
+
+def matches(row, filters):
+    for name, field, compare in (
+        ("min_price", "price", lambda a, b: a >= b), ("max_price", "price", lambda a, b: a <= b),
+        ("min_surface", "usable_m2", lambda a, b: a >= b), ("max_surface", "usable_m2", lambda a, b: a <= b),
+        ("rooms", "rooms", lambda a, b: a == b), ("floor", "floor", lambda a, b: a == b),
+        ("seller", "seller_type", lambda a, b: a == b), ("currency", "currency", lambda a, b: a.upper() == b),
+    ):
+        wanted, actual = filters[name], row[field]
+        if field == "usable_m2" and actual is None:
+            actual = row["land_m2"]
+        if wanted is not None and (actual is None or not compare(actual, wanted)):
+            return False
+    return True
+
+
+def search(client, options, filters, *, snapshot=False):
+    base = search_url(options)
+    first_page, offset = (1, 0) if snapshot else options.cursor
+    page_number = first_page
+    seen, items, observed_versions = set(), [], set()
+    total_seen = None
+    warnings = set()
+    fetch_details = getattr(options, "details", False)
+    filtering = any(value is not None for value in filters.values())
+    all_pages = snapshot or options.all_pages
+    limit = None if snapshot else options.limit
+    while True:
+        url = base if page_number == 1 else f"{base}?page={page_number}"
+        entry = client.get(url, fresh=snapshot or options.fresh)
+        if entry["status"] in (404, 410):
+            raise Failure(4, "search_route_missing", "The public search route was not found")
+        rows, (link, total, last, current, has_next), version = search_page(entry, warnings=warnings)
+        if version is not None:
+            observed_versions.add(str(version))
+        if current is not None and current != page_number:
+            raise Failure(4, "pagination_unverified", "Search returned a different page number")
+        if total is not None:
+            if total_seen is not None and total_seen != total:
+                raise Failure(4, "pagination_unverified", "Reported total changed during pagination")
+            total_seen = total
+        new = []
+        for row in rows:
+            if row["id"] not in seen:
+                seen.add(row["id"])
+                new.append(row)
+        if page_number > first_page and not new:
+            raise Failure(4, "pagination_unverified", "Search returned an empty or repeated continuation page")
+        if offset and offset >= len(new):
+            raise Failure(4, "pagination_unverified", "Cursor offset exceeds the current page")
+        for index, row in enumerate(new[offset:], offset):
+            if fetch_details or filtering:
+                detailed = client.get(row["source_url"], fresh=snapshot or options.fresh)
+                if detailed["status"] in (404, 410):
+                    raise Failure(4, "listing_disappeared", f"Listing {row['id']} disappeared during search", True)
+                detail, _ = detail_page(detailed, warnings=warnings)
+                summary = row
+                row = {key: detail[key] if detail[key] is not None else summary[key] for key in ROW_FIELDS}
+                row["public_fields"] = {**summary["public_fields"], **detail["public_fields"]}
+                if row["price_per_m2_source"] == "computed" or row["price_per_m2"] is None:
+                    area = row["usable_m2"] or row["land_m2"]
+                    if row["price"] is not None and area and area > 0:
+                        row["price_per_m2"] = round(row["price"] / area, 2)
+                        row["price_per_m2_source"] = "computed"
+            if matches(row, filters):
+                items.append(row)
+                if limit is not None and len(items) >= limit and index + 1 < len(new):
+                    return {"items": items, "site_total": total_seen, "unique_listings": len(seen),
+                            "pages": page_number - first_page + 1, "next_cursor": f"{page_number}:{index + 1}",
+                            "complete": False, "limited": True, "web_versions": sorted(observed_versions),
+                            "source_url": base, "warnings": sorted(warnings)}
+        offset = 0
+        has_more = bool(link) or has_next is True or (last is not None and page_number < last)
+        known_end = has_next is False or (last is not None and page_number >= last)
+        if first_page == 1 and total_seen is not None and len(seen) >= total_seen:
+            known_end = True
+        if link:
+            try:
+                next_url = public_url(urljoin(url, link))
+            except Failure as exc:
+                raise Failure(4, "pagination_unverified", "Unsupported next-page URL") from exc
+            if next_url != f"{base}?page={page_number + 1}":
+                raise Failure(4, "pagination_unverified", "Next-page link changed the search scope")
+        if has_more and known_end:
+            raise Failure(4, "pagination_unverified", "Conflicting pagination signals")
+        if not has_more and not known_end and first_page == 1 and total_seen is not None:
+            has_more = len(seen) < total_seen
+        if not has_more and all_pages:
+            if not known_end or (total_seen is not None and first_page == 1 and len(seen) != total_seen):
+                raise Failure(4, "pagination_unverified", "Cannot verify the end or reconcile the listing total")
+        if not has_more or not all_pages or (limit is not None and len(items) >= limit):
+            return {"items": items[:limit], "site_total": total_seen, "unique_listings": len(seen),
+                    "pages": page_number - first_page + 1, "next_cursor": str(page_number + 1) if has_more else None,
+                    "complete": known_end and not has_more and (limit is None or len(items) <= limit),
+                    "limited": has_more and limit is not None and len(items) >= limit, "web_versions": sorted(observed_versions),
+                    "source_url": base, "warnings": sorted(warnings)}
+        page_number += 1
