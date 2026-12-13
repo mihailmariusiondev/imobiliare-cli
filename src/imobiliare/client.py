@@ -97,11 +97,14 @@ def write_json(path, value):
         Path(temporary).unlink(missing_ok=True)
 
 
-def read_json(path, default=None):
+def read_json(path, default=None, kind=dict):
     try:
-        return json.loads(path.read_text())
+        value = json.loads(path.read_text())
     except FileNotFoundError:
         return default
+    if not isinstance(value, kind):
+        raise ValueError("state file has an unexpected shape")
+    return value
 
 
 def retry_delay(headers, default):
@@ -176,6 +179,9 @@ class Client:
             cooldown = read_json(self.state / "cooldown.json")
             if cooldown and cooldown["until"] > time.time():
                 raise Failure(5, "cooldown", f"Cooldown until {cooldown['until_utc']} ({cooldown['reason']})", True)
+            backoff = read_json(self.state / "backoff.json")
+            if backoff and backoff["until"] > time.time():
+                raise Failure(4, "upstream", f"Imobiliare.ro server-error backoff until {backoff['until_utc']}", True)
             path = self.cache_path(url)
             cached = read_json(path)
             if not fresh and self.age and cached and time.time() - cached["retrieved_at"] <= self.age:
@@ -183,7 +189,7 @@ class Client:
 
             clock = self.state / "request-clock.json"
             delay = max(10, (self.policy.crawl_delay(AGENT) or 0) if self.policy else 0)
-            time.sleep(max(0, read_json(clock, 0) + delay - time.time()))
+            time.sleep(max(0, read_json(clock, 0, (int, float)) + delay - time.time()))
             write_json(clock, time.time())
             self.requests += 1
             request = Request(url, headers={"User-Agent": AGENT, "Accept": "text/html,text/plain,application/json"},
@@ -205,7 +211,7 @@ class Client:
                 raise Failure(3, "auth_required", "The site requires authentication")
             if 500 <= status < 600:
                 until = time.time() + retry_delay(headers, 30)
-                write_json(clock, until)
+                write_json(self.state / "backoff.json", {"until": until, "until_utc": stamp(until)})
                 raise Failure(4, "upstream", f"Imobiliare.ro returned HTTP {status}", True)
             missing = status in (404, 410)
             if not missing and (status != 200 or len(body) > 16 * 1024 * 1024):

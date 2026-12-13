@@ -468,3 +468,44 @@ def test_live_drift_accepts_empty_search_and_rejects_robots(capsys, monkeypatch)
     }}
     assert data["warnings"] == ["search.pagination.current", "search.pagination.last", "search.pagination.next"]
     assert len(requests) == 2
+
+
+# Chaos matrix: corrupt state, unrecognised pages, server-error backoff.
+@pytest.mark.parametrize("name", ["cooldown.json", "request-clock.json"])
+@pytest.mark.parametrize("garbage", ["", "{not json", '"x"', "[]"])
+def test_corrupt_state_file_never_ends_ok(name, garbage, tmp_path, capsys, monkeypatch):
+    state = tmp_path / "state" / "imobiliare"
+    state.mkdir(parents=True)
+    (state / name).write_text(garbage)
+    requests = fake_http(monkeypatch, [(200, {}, b"User-agent: *\n")] * 2)
+    code = cli.main(["doctor", "--live", "--json"])
+    result = json.loads(capsys.readouterr().out)
+    if result["ok"]:  # only a state file the code can safely ignore may still read
+        assert code == 0 and len(requests) == 1
+    else:
+        assert code != 0 and result["error"]["code"]
+
+
+@pytest.mark.parametrize("body", [b"", b"<html></html>", b"\x00\xff garbage", b'{"error":"login"}'])
+@pytest.mark.parametrize("command", [["search", "--fresh", "--limit", "1"], ["detail", "/oferta/example-42"]])
+def test_200_without_page_data_is_drift_not_ok(body, command, capsys, monkeypatch):
+    fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), (200, {}, body)])
+    result = invoke([*command, "--json"], capsys)
+    assert result["ok"] is False and result["exit_code"] == 4
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+def test_server_error_backs_off_without_sleeping_for_retry_after(status, capsys, monkeypatch):
+    now = [1000.0]
+    sleeps = []
+    monkeypatch.setattr("imobiliare.client.time.time", lambda: now[0])
+    monkeypatch.setattr("imobiliare.client.time.sleep", sleeps.append)
+    requests = fake_http(monkeypatch, [(status, {"Retry-After": "3600"}, b"down")])
+    first = invoke(["doctor", "--live", "--json"], capsys)
+    assert (first["exit_code"], first["error"]["retryable"]) == (4, True)
+    second = invoke(["doctor", "--live", "--json"], capsys)
+    assert second["exit_code"] == 4 and len(requests) == 1
+    assert max(sleeps, default=0) < 60
+    now[0] += 3600
+    fake_http(monkeypatch, [(200, {}, b"User-agent: *\n")])
+    assert invoke(["doctor", "--live", "--json"], capsys)["ok"]

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A 5xx answer now starts a short backoff that refuses reads with exit 4 (it used to sleep for `Retry-After` and retry). A state file with an unexpected JSON shape ends in a `local_failure` error instead of a traceback.
+
 - Generate the command inventory from CLI help and add an example configuration.
 
 - Report unavailable optional listing and pagination fields in `data.warnings`. Required structure failures identify the command and field in the JSON envelope and in selftest rows.
