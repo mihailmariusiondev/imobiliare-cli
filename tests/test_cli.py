@@ -92,6 +92,7 @@ def test_usage(args, capsys):
     (200, {"cf-mitigated": "challenge"}, b"no"),
     (200, {}, b"<script src='https://ct.captcha-delivery.com/c.js'></script>"),
     (503, {}, b"<title>Attention Required!</title>"),
+    (200, {}, b"<script>window._cf_chl_opt={cvId:'3'};</script>"),
 ])
 def test_blocks_are_persistent_and_never_replayed(status, headers, body, capsys, monkeypatch):
     requests = fake_http(monkeypatch, [(status, headers, body)])
@@ -509,3 +510,8 @@ def test_server_error_backs_off_without_sleeping_for_retry_after(status, capsys,
     now[0] += 3600
     fake_http(monkeypatch, [(200, {}, b"User-agent: *\n")])
     assert invoke(["doctor", "--live", "--json"], capsys)["ok"]
+
+
+def test_cloudflare_js_script_on_a_normal_page_is_not_a_challenge():
+    from imobiliare.client import challenge
+    assert not challenge({}, b"<html><script src='/cdn-cgi/challenge-platform/scripts/jsd/main.js'></script></html>")

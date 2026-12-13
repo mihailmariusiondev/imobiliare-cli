@@ -120,7 +120,8 @@ def retry_delay(headers, default):
 def challenge(headers, body):
     sample = body[:65536].lower()
     return headers.get("cf-mitigated", "").lower() == "challenge" or any(
-        marker in sample for marker in (b"captcha-delivery.com", b"/cdn-cgi/challenge-platform/",
+        # _cf_chl_opt only on a challenge page: /cdn-cgi/challenge-platform/ is also Cloudflare's JS script on normal pages
+        marker in sample for marker in (b"captcha-delivery.com", b"_cf_chl_opt",
                                         b"<title>attention required!", b"<title>just a moment",
                                         b"sorry, you have been blocked")
     )
