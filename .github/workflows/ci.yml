@@ -1,27 +1,23 @@
 name: ci
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"   # weekly: only audit and smoke run
 permissions:
   contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6
-      - run: uv sync --locked --group dev
-      - run: uv run --locked pytest
-      - run: uv run --locked python scripts/command-inventory.py --check
   secrets:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
-        with:
-          persist-credentials: false
-      - run: |
-          snapshot=$(mktemp -d)
-          git archive HEAD | tar -x -C "$snapshot"
-          docker run --rm -v "$snapshot:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.30.1 dir --redact=100 /repo
-          docker run --rm -v "$snapshot:/repo:ro" ghcr.io/trufflesecurity/trufflehog:3.100.1 \
-            filesystem --no-verification --no-update --fail /repo >/dev/null
+    uses: mihailmariusiondev/ci-workflows/.github/workflows/secrets.yml@v1
+  python:
+    uses: mihailmariusiondev/ci-workflows/.github/workflows/python-cli.yml@v1
+    with:
+      command: imobiliare
+      min_python: "3.11"
+      smoke: |
+        imobiliare --help >/dev/null
+        imobiliare selftest >/dev/null
+        imobiliare drift >/dev/null
