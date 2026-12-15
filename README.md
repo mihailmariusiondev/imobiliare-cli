@@ -26,13 +26,13 @@ Use an activated virtual environment if your system manages its Python installat
 | `imobiliare doctor` | inspect local configuration, paths, cooldown and robots status | `--help`, `--json`, `--live` |
 | `imobiliare drift` | check packaged shapes or one live search or detail page | `--help`, `--json`, `--live`, `--url` |
 | `imobiliare selftest` | check read commands offline or on public pages | `--help`, `--json`, `--live` |
-| `imobiliare search` | search listings with local filters | `--help`, `--json`, `--transaction`, `--category`, `--county`, `--city`, `--min-price`, `--max-price`, `--min-surface`, `--max-surface`, `--rooms`, `--floor`, `--seller`, `--currency`, `--fresh`, `--max-age`, `--format`, `--limit`, `--cursor`, `--all-pages`, `--details` |
+| `imobiliare search` | search listings with local filters | `--help`, `--json`, `--transaction`, `--category`, `--county`, `--city`, `--min-price`, `--max-price`, `--min-surface`, `--max-surface`, `--rooms`, `--floor`, `--seller`, `--currency`, `--fresh`, `--max-age`, `--format`, `--limit`, `--fields`, `--cursor`, `--all-pages`, `--details` |
 | `imobiliare detail` | read one listing by its public URL | `--help`, `--json`, `--fresh`, `--max-age`, `--format` |
 | `imobiliare raw` | GET a public route and inspect its redacted page payload | `--help`, `--json`, `--fresh`, `--max-age` |
 | `imobiliare history` | work with local listing observations | `--help`, `--json` |
 | `imobiliare history snapshot` | observe one complete search and save it locally | `--help`, `--json`, `--format`, `--transaction`, `--category`, `--county`, `--city`, `--min-price`, `--max-price`, `--min-surface`, `--max-surface`, `--rooms`, `--floor`, `--seller`, `--currency`, `--details` |
-| `imobiliare history show` | read the local observation series for one listing ID | `--help`, `--json`, `--format` |
-| `imobiliare diff` | compare the latest two snapshots of the same search | `--help`, `--json`, `--transaction`, `--category`, `--county`, `--city`, `--min-price`, `--max-price`, `--min-surface`, `--max-surface`, `--rooms`, `--floor`, `--seller`, `--currency`, `--format` |
+| `imobiliare history show` | read the local observation series for one listing ID | `--help`, `--json`, `--format`, `--fields` |
+| `imobiliare diff` | compare the latest two snapshots of the same search | `--help`, `--json`, `--transaction`, `--category`, `--county`, `--city`, `--min-price`, `--max-price`, `--min-surface`, `--max-surface`, `--rooms`, `--floor`, `--seller`, `--currency`, `--fields`, `--format` |
 <!-- command-inventory:end -->
 
 ## Quick start
@@ -69,6 +69,8 @@ Settings are resolved in this order. Environment variables take precedence over 
 ## Output and exit codes
 
 `--json` before or after a command prints one envelope with `schema_version` (2), `ok`, `outcome`, `exit_code`, `data`, and `error`. An error has `code`, `message`, `retryable`, `write_happened` (always false for site writes), and `next_step`. `empty` means a complete query matched nothing. `not_found` is a missing lookup or missing snapshot pair. `partial` means an empty page or span was inconclusive.
+
+A usage error is an envelope too (exit 2): `error.message` names the bad flag or command as typed and `error.next_step` is the corrected command when one is close (`imobiliare search --ctiy X` suggests `--city`). `--fields id,price` keeps only those keys of each row (search, diff, history show); `search` reports `next_cursor` and `truncated`. The search flags are shared with olx, storia and publi24: `--transaction`/`--deal`, `--category`/`--kind`/`--property`/`--estate` (singular or plural values), `--min-price`/`--price-min` and the other bounds, `--limit`/`--amount`/`--count`, `--all-pages`/`--all`.
 
 `--format jsonl` or `--format csv` prints rows only and is an alternative to `--json`. Nested CSV fields are JSON text. Rows carry `source_url` and `retrieved_utc`. Missing fields are null in JSON. When price per m² is derived, `price_per_m2_source` reads `computed`.
 

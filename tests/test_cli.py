@@ -80,7 +80,7 @@ def test_doctor_and_drift_offline(sample, capsys, monkeypatch):
     assert invoke(["drift", "--json"], capsys)["data"]["checked"]["detail"]["web_version"] == "synthetic-v1"
 
 
-@pytest.mark.parametrize("args", [["search", "--all"], ["detail", "--max-ag", "2"], ["raw", "/api/ad"],
+@pytest.mark.parametrize("args", [["search", "--zzz"], ["detail", "--max-ag", "2"], ["raw", "/api/ad"],
                                   ["search", "--min-price", "nan"], ["search", "--format", "csv"],
                                   ["history", "snapshot", "--confirm"]])
 def test_usage(args, capsys):
@@ -515,3 +515,27 @@ def test_server_error_backs_off_without_sleeping_for_retry_after(status, capsys,
 def test_cloudflare_js_script_on_a_normal_page_is_not_a_challenge():
     from imobiliare.client import challenge
     assert not challenge({}, b"<html><script src='/cdn-cgi/challenge-platform/scripts/jsd/main.js'></script></html>")
+
+
+def test_usage_error_names_the_fix(capsys):
+    for args, word, fix in ((["doctr"], "doctr", "Did you mean `imobiliare --json doctor`?"),
+                            (["search", "--ctiy", "Sibiu"], "--ctiy", "Did you mean `imobiliare --json search --city Sibiu`?"),
+                            (["search", "--transaction", "sael"], "sael", "Did you mean `imobiliare --json search --transaction sale`?")):
+        env = invoke(["--json", *args], capsys)
+        assert env["exit_code"] == 2 and word in env["error"]["message"] and env["error"]["next_step"] == fix
+
+
+def test_sibling_spellings():
+    options = cli.make_parser().parse_args(["search", "--deal", "rent", "--kind", "house", "--price-min", "5", "--surface-max", "9",
+                                        "--amount", "3", "--all"])
+    assert (options.transaction, options.category, options.min_price, options.max_surface, options.limit, options.all_pages) == (
+        "rent", "houses", 5, 9, 3, True)
+
+
+def test_fields_projection_and_truncated(sample, capsys, monkeypatch):
+    fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), response(sample["search"]["entry"])])
+    flags = ["--json", "search", "--county", "Bihor", "--city", "Oradea", "--limit", "1", "--fields", "id,price"]
+    data = invoke(flags, capsys)["data"]
+    assert [set(row) for row in data["items"]] == [{"id", "price"}] and data["truncated"] in (True, False)
+    bad = invoke([*flags[:-1], "idd"], capsys)["error"]
+    assert "'idd'" in bad["message"] and "Did you mean 'id'?" in bad["next_step"]

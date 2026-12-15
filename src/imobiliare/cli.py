@@ -1,10 +1,12 @@
 """Command-line contract and export formatting."""
 import argparse
 import csv
+import difflib
 from importlib.metadata import version
 import json
 import math
 import re
+import shlex
 import sqlite3
 import sys
 
@@ -31,12 +33,63 @@ ERROR_NEXT = {
 }
 
 
+ARGV = []  # the arguments being parsed: a usage error's hint quotes them with the typo fixed
+
+
+def hint(parser, argv, message):
+    """next_step of an argparse error: the full corrected command when a valid word is close to the bad one, else the --help to run.
+    Same function as cli_session.cli.hint (this CLI does not depend on cli-session). shortcut: reads argparse's private _actions."""
+    sub, path = parser, [parser.prog]
+    for tok in argv:
+        for a in sub._actions:
+            if isinstance(a, argparse._SubParsersAction) and tok in a.choices:
+                sub = a.choices[tok]
+                path.append(tok)
+                break
+    bad = re.match(r"unrecognized arguments: (\S+)", message) or re.search(r"invalid choice: '([^']*)'", message)
+    if bad:
+        word = bad[1].split("=")[0]
+        if word.startswith("-"):
+            pool = [s for a in sub._actions for s in a.option_strings]
+        else:
+            pool = re.sub(r"['\"]", "", (re.search(r"choose from (.*)\)", message) or [None, ""])[1]).split(", ")
+        close = difflib.get_close_matches(word, pool, 1, 0.6)
+        if close:
+            return "Did you mean `%s`?" % shlex.join([parser.prog] + [close[0] + t[len(word):] if t.split("=")[0] == word else t for t in argv])
+    return f"Run `{' '.join(path)} --help`."
+
+
 class Parser(argparse.ArgumentParser):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, allow_abbrev=False, **kwargs)
 
+    def parse_args(self, args=None, namespace=None):
+        ARGV[:] = sys.argv[1:] if args is None else args
+        return super().parse_args(args, namespace)
+
     def error(self, message):
-        raise Failure(2, "usage", message)
+        failure = Failure(2, "usage", message)
+        failure.next_step = hint(make_parser(), ARGV, message)
+        raise failure
+
+
+def category(value):
+    return {"apartment": "apartments", "house": "houses", "lands": "land"}.get(value, value)
+
+
+def fields(value):
+    return [f for f in value.split(",") if f]
+
+
+def project(rows, wanted):
+    known = {key for row in rows for key in row}
+    for field in wanted:
+        if rows and field not in known:
+            close = difflib.get_close_matches(field, sorted(known), 1, 0.6)
+            failure = Failure(2, "usage", f"unknown field {field!r} in --fields")
+            failure.next_step = (f"Did you mean {close[0]!r}? " if close else "") + "The fields of this command's rows: " + ", ".join(sorted(known)) + "."
+            raise failure
+    return [{field: row.get(field) for field in wanted} for row in rows]
 
 
 def adjacent_options(parser):
@@ -49,12 +102,13 @@ def add_export(parser):
 
 
 def add_query(parser):
-    parser.add_argument("--transaction", choices=["sale", "rent"], default="sale")
-    parser.add_argument("--category", choices=["apartments", "houses", "land"], default="apartments")
+    parser.add_argument("--transaction", "--deal", choices=["sale", "rent"], default="sale")
+    parser.add_argument("--category", "--kind", "--property", "--estate", type=category, choices=["apartments", "houses", "land"],
+                        default="apartments", help="property type; the singular spellings (apartment, house) work too")
     parser.add_argument("--county", help="Romanian county name or slug")
     parser.add_argument("--city", help="Romanian city name or slug")
     for key in ("min-price", "max-price", "min-surface", "max-surface"):
-        parser.add_argument("--" + key, type=float, help=key.replace("-", " "))
+        parser.add_argument("--" + key, "--" + "-".join(reversed(key.split("-"))), type=float, help=key.replace("-", " "))
     parser.add_argument("--rooms", type=int, help="exact room count")
     parser.add_argument("--floor", type=int, help="exact floor, zero for ground")
     parser.add_argument("--seller", choices=["private", "agency"], help="seller type")
@@ -74,7 +128,8 @@ def cursor(value):
 
 
 def make_parser():
-    root = Parser(prog="imobiliare", description="Read public Imobiliare.ro listings.")
+    root = Parser(prog="imobiliare", description="Read public Imobiliare.ro listings.", formatter_class=argparse.RawDescriptionHelpFormatter,
+                  epilog="Exit codes: 0 ok, empty or not found; 1 local failure; 2 usage; 3 not used (anonymous reads); 4 upstream or page shape changed; 5 blocked or cooling down")
     adjacent_options(root)
     commands = root.add_subparsers(dest="command", required=True)
 
@@ -96,9 +151,10 @@ def make_parser():
     add_query(sub)
     add_cache(sub)
     add_export(sub)
-    sub.add_argument("--limit", type=int, help="cap rows, default 50 without --all-pages")
+    sub.add_argument("--limit", "--amount", "--count", "--max", type=int, help="cap rows, default 50 without --all-pages")
+    sub.add_argument("--fields", type=fields, metavar="A,B", help="keep only these keys of each row (for example id,price)")
     sub.add_argument("--cursor", type=cursor, default=(1, 0), help="resume at a returned next_cursor")
-    sub.add_argument("--all-pages", action="store_true", help="follow allowed pages to the end")
+    sub.add_argument("--all-pages", "--all", action="store_true", help="follow allowed pages to the end")
     sub.add_argument("--details", action="store_true", help="fetch detail for each listing")
     sub = command("detail", "read one listing by its public URL")
     sub.add_argument("url")
@@ -119,8 +175,10 @@ def make_parser():
             cmd.add_argument("--details", action="store_true", help="make extra listing reads to include detail fields in SQLite")
         else:
             cmd.add_argument("id", help="listing ID")
+            cmd.add_argument("--fields", type=fields, metavar="A,B", help="keep only these keys of each row")
     sub = command("diff", "compare the latest two snapshots of the same search")
     add_query(sub)
+    sub.add_argument("--fields", type=fields, metavar="A,B", help="keep only these keys of each row")
     add_export(sub)
     return root
 
@@ -200,6 +258,7 @@ def run(options, client):
     if snapshot:
         data["snapshot_id"] = save_snapshot(database, scope, started, stamp(), data["items"])
     data["requests"] = client.requests
+    data["truncated"] = data.get("next_cursor") is not None
     return data, "ok" if data["items"] else "empty" if data["complete"] else "partial"
 
 
@@ -283,6 +342,8 @@ def main(argv=None):
         age = getattr(parsed, "max_age", None)
         client = Client(max_age() if age is None else age)
         data, outcome = run(parsed, client)
+        if getattr(parsed, "fields", None):
+            data["items"] = project(data["items"], parsed.fields)
         error, status = None, 0
         if outcome == "selftest_failed":
             status = 4
@@ -299,7 +360,7 @@ def main(argv=None):
             data.update(command=command, field=exc.field)
             message = f"imobiliare {command}: {message}"
         error = {"code": exc.code, "message": message, "retryable": exc.retryable,
-                 "write_happened": False, "next_step": ERROR_NEXT.get(exc.code, NEXT[status])}
+                 "write_happened": False, "next_step": getattr(exc, "next_step", None) or ERROR_NEXT.get(exc.code, NEXT[status])}
     except (OSError, ValueError, sqlite3.Error) as exc:
         status, outcome = 1, "local_failure"
         data = {"requests": client.requests if client else 0}

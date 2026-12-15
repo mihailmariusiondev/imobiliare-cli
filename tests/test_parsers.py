@@ -46,7 +46,7 @@ def test_flag_values(args, expected):
 @pytest.mark.parametrize(("args", "message"), [
     ([], "required"),
     (["--jso", "doctor"], "unrecognized arguments: --jso"),
-    (["search", "--all"], "unrecognized arguments: --all"),
+    (["search", "--zzz"], "unrecognized arguments: --zzz"),
     (["history", "snapshot", "--detail"], "unrecognized arguments: --detail"),
     (["doctor", "--liv"], "unrecognized arguments: --liv"),
     (["detail"], "required"),
