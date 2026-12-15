@@ -1,3 +1,5 @@
 # Copy to ${XDG_CONFIG_HOME:-~/.config}/imobiliare/config.
 # An environment variable of the same name overrides this value.
 IMOBILIARE_MAX_AGE=900
+# Chrome user-data directory whose imobiliare.ro cookies are used (read from its files; no browser is started).
+# IMOBILIARE_CHROME_PROFILE=~/.config/google-chrome

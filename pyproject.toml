@@ -10,7 +10,7 @@ license-files = ["LICENSE"]
 description = "Read public Imobiliare.ro property listings and compare local price snapshots."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["Protego==0.7.0"]
+dependencies = ["Protego==0.7.0", "cli-session @ git+https://github.com/mihailmariusiondev/cli-session@648fbcbd7c0f90996d227f38a3bb8a5031e7fde8"]
 
 [project.scripts]
 imobiliare = "imobiliare.cli:main"

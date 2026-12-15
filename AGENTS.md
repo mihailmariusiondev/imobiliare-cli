@@ -10,10 +10,12 @@ Skill: `skill/SKILL.md`
 | README command table | `uv run --locked python scripts/command-inventory.py` (`--check` is what CI runs) |
 
 ## Runtime
-- `uv`, Python >=3.11; dependency `Protego` (robots.txt).
+- `uv`, Python >=3.11; dependencies `Protego` (robots.txt) and `cli-session` (owner-Chrome cookies, Chrome TLS fingerprint).
 
 ## Gotchas
 - Tests run with sockets disabled (`--disable-socket`) on synthetic responses.
 - `IMOBILIARE_MAX_AGE` (default 900 s): environment first, then `${XDG_CONFIG_HOME:-~/.config}/imobiliare/config`. Cache, state and history use the other XDG dirs under `imobiliare/`.
-- Anonymous GETs only, robots.txt obeyed; exit 5 means blocked, stop and honor the cooldown.
+- GETs only, with the owner Chrome profile's clearance cookies read from disk (`IMOBILIARE_CHROME_PROFILE`), never a browser at runtime. robots.txt obeyed; exit 5 means blocked, stop and honor the cooldown.
+- Rule 16: a run sends 20 requests at most (200 with `--all-pages`, snapshots), `--details` is the only thing that reads listing pages, `--dry-run` counts first.
+- Fixtures are synthetic: no real listing id, agency, phone or name in the repo (public).
 - `--live` (doctor, drift, selftest) hits the real site: manual only.

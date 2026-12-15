@@ -10,11 +10,12 @@ import shlex
 import sqlite3
 import sys
 
-from .client import Client, Failure, config_path, max_age, parse_age, public_url, stamp
+from .client import BUDGET, BUDGET_ALL, Client, Failure, ROBOTS, config_path, max_age, parse_age, public_url, read_json, stamp
 from .drift import drift
 from .history import compare, history_path, observations, save_snapshot, scope_key
-from .site import Page, ResponseDrift, ROW_FIELDS, detail_page, sanitized, search, search_url
+from .site import Page, ResponseDrift, ROW_FIELDS, detail_page, sanitized, search, search_page, search_url
 
+PAGE_SIZE = 30  # listings per search page, as the site's own page sends them
 FILTERS = ("min_price", "max_price", "rooms", "min_surface", "max_surface", "floor", "seller", "currency")
 NEXT = {
     1: "Check the local paths in imobiliare doctor --json.",
@@ -115,6 +116,10 @@ def add_query(parser):
     parser.add_argument("--currency", type=str.upper, choices=["EUR", "RON"], help="price currency")
 
 
+def add_dry_run(parser):
+    parser.add_argument("--dry-run", action="store_true", help="print the estimated number of site requests and send none")
+
+
 def add_cache(parser):
     parser.add_argument("--fresh", action="store_true", help="ignore cached HTTP responses")
     parser.add_argument("--max-age", type=parse_age, help="maximum cache age in seconds")
@@ -151,7 +156,8 @@ def make_parser():
     add_query(sub)
     add_cache(sub)
     add_export(sub)
-    sub.add_argument("--limit", "--amount", "--count", "--max", type=int, help="cap rows, default 50 without --all-pages")
+    add_dry_run(sub)
+    sub.add_argument("--limit", "--amount", "--count", "--max", type=int, help="cap rows, default 30 (one page) without --all-pages")
     sub.add_argument("--fields", type=fields, metavar="A,B", help="keep only these keys of each row (for example id,price)")
     sub.add_argument("--cursor", type=cursor, default=(1, 0), help="resume at a returned next_cursor")
     sub.add_argument("--all-pages", "--all", action="store_true", help="follow allowed pages to the end")
@@ -173,6 +179,7 @@ def make_parser():
         if name == "snapshot":
             add_query(cmd)
             cmd.add_argument("--details", action="store_true", help="make extra listing reads to include detail fields in SQLite")
+            add_dry_run(cmd)
         else:
             cmd.add_argument("id", help="listing ID")
             cmd.add_argument("--fields", type=fields, metavar="A,B", help="keep only these keys of each row")
@@ -207,7 +214,7 @@ def run(options, client):
         if options.live:
             client.robots(fresh=True)
         return {**client.diagnostics(), "version": version("imobiliare-cli"), "config": str(config_path()),
-                "config_names": ["IMOBILIARE_MAX_AGE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
+                "config_names": ["IMOBILIARE_MAX_AGE", "IMOBILIARE_CHROME_PROFILE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
                                  "XDG_STATE_HOME", "XDG_DATA_HOME"],
                 "history": str(database), "requests": client.requests}, "ok"
     if command == "drift":
@@ -252,7 +259,9 @@ def run(options, client):
         if options.limit is not None and options.limit < 1:
             raise Failure(2, "usage", "limit must be positive")
         if not options.all_pages and options.limit is None:
-            options.limit = 50
+            options.limit = PAGE_SIZE
+    if getattr(options, "dry_run", False):
+        return estimate(client, options, snapshot), "ok"
     started = stamp()
     data = search(client, options, filters, snapshot=snapshot)
     if snapshot:
@@ -260,6 +269,21 @@ def run(options, client):
     data["requests"] = client.requests
     data["truncated"] = data.get("next_cursor") is not None
     return data, "ok" if data["items"] else "empty" if data["complete"] else "partial"
+
+
+def estimate(client, options, snapshot):
+    """The site requests a search would send (an upper bound, capped by the budget), from the cached first page when there is one."""
+    first = read_json(client.cache_path(search_url(options)))
+    try:
+        last = search_page(first)[1][2] if first else None
+    except Failure:
+        last = None
+    start = 1 if snapshot else options.cursor[0]
+    pages = max(1, last - start + 1) if last and (snapshot or options.all_pages) else 1
+    robots = 0 if read_json(client.cache_path(ROBOTS)) else 1
+    details = pages * PAGE_SIZE if options.details else 0
+    return {"items": [], "dry_run": True, "estimated_requests": min(robots + pages + details, client.budget), "robots_requests": robots,
+            "search_pages": pages, "pages_known": bool(last), "detail_requests": details, "budget": client.budget, "requests": 0}
 
 
 def selftest(client, live):
@@ -340,7 +364,8 @@ def main(argv=None):
         if machine and output_format:
             raise Failure(2, "usage", "choose either --json or --format")
         age = getattr(parsed, "max_age", None)
-        client = Client(max_age() if age is None else age)
+        everything = getattr(parsed, "all_pages", False) or getattr(parsed, "history_command", None) == "snapshot"
+        client = Client(max_age() if age is None else age, BUDGET_ALL if everything else BUDGET)
         data, outcome = run(parsed, client)
         if getattr(parsed, "fields", None):
             data["items"] = project(data["items"], parsed.fields)

@@ -290,7 +290,7 @@ def test_help_describes_flags_on_each_command():
         "--max-age": "maximum cache age in seconds",
         "--live": "perform a small live read",
         "--url": "search or detail URL for --live",
-        "--limit": "cap rows, default 50 without --all-pages",
+        "--limit": "cap rows, default 30 (one page) without --all-pages",
         "--cursor": "resume at a returned next_cursor",
         "--all-pages": "follow allowed pages to the end",
         "--details": "fetch detail for each listing",

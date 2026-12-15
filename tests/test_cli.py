@@ -1,10 +1,10 @@
 import html
-from io import BytesIO
 import json
 from pathlib import Path
+import re
 import shutil
 import socket
-from urllib.error import HTTPError, URLError
+from types import SimpleNamespace
 
 import pytest
 from pytest_socket import SocketBlockedError
@@ -21,6 +21,7 @@ def isolated(tmp_path, monkeypatch):
     for key in ("CACHE", "CONFIG", "STATE", "DATA"):
         monkeypatch.setenv(f"XDG_{key}_HOME", str(tmp_path / key.lower()))
     monkeypatch.delenv("IMOBILIARE_MAX_AGE", raising=False)
+    monkeypatch.setenv("IMOBILIARE_CHROME_PROFILE", str(tmp_path / "no-chrome"))  # never the real browser profile
     monkeypatch.setattr("imobiliare.client.time.sleep", lambda _: None)
 
 
@@ -45,22 +46,15 @@ def invoke(args, capsys):
 
 
 def fake_http(monkeypatch, responses):
+    """Replace the transport (cli-session's send): each call pops one (status, headers, body) and is recorded."""
     requests = []
 
-    class Response(BytesIO):
-        def __init__(self, status, headers, body):
-            super().__init__(body)
-            self.status = status
-            self.headers = headers
+    def send(jar, method, url, headers, body=None, *, impersonate):
+        requests.append(SimpleNamespace(full_url=url, get_method=lambda: method, headers=headers, impersonate=impersonate))
+        status, reply_headers, content = responses.pop(0)
+        return status, {key.lower(): value for key, value in reply_headers.items()}, content
 
-    def open_request(request, timeout):
-        requests.append(request)
-        status, headers, body = responses.pop(0)
-        if status >= 400:
-            raise HTTPError(request.full_url, status, "test", headers, BytesIO(body))
-        return Response(status, headers, body)
-
-    monkeypatch.setattr("urllib.request.OpenerDirector.open", lambda _, *a, **k: open_request(*a, **k))
+    monkeypatch.setattr("imobiliare.client.send", send)
     return requests
 
 
@@ -72,7 +66,7 @@ def test_network_is_blocked():
 def test_doctor_and_drift_offline(sample, capsys, monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("offline command attempted HTTP")
-    monkeypatch.setattr("urllib.request.OpenerDirector.open", unexpected)
+    monkeypatch.setattr("imobiliare.client.send", unexpected)
     doctor = invoke(["--json", "doctor"], capsys)["data"]
     assert doctor["requests"] == 0 and doctor["auth_source"] == "none"
     assert doctor["secret_names"] == [] and doctor["robots"]["status"] is None
@@ -161,17 +155,16 @@ def page_with(entry, nodes, page, last, total):
 
 
 def test_search_and_csv(sample, capsys, monkeypatch):
-    requests = fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), response(sample["search"]["entry"]),
-                                       response(sample["detail"]["entry"])])
+    requests = fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), response(sample["search"]["entry"])])
     flags = ["--county", "Bihor", "--city", "Oradea", "--all-pages", "--seller", "private", "--floor", "2"]
     data = invoke(["search", *flags, "--json"], capsys)["data"]
-    assert data["pages"] == 1 and data["site_total"] == 1 and data["complete"] and data["requests"] == 3
+    assert data["pages"] == 1 and data["site_total"] == 1 and data["complete"] and data["requests"] == 2  # filters read the cards: no detail GET
     assert requests[1].full_url == sample["search"]["entry"]["source_url"]
     assert len(data["items"]) == 1
     assert cli.main(["search", *flags, "--format", "csv"]) == 0
     output = capsys.readouterr().out
     assert "previous_price" in output and "1600.0" in output
-    assert len(requests) == 3
+    assert len(requests) == 2
 
 
 def test_paging_and_cursor(sample, capsys, monkeypatch):
@@ -279,8 +272,8 @@ def test_selftest_live_replay_discovers_listing(sample, capsys, monkeypatch):
 def test_network_next_step_can_recover(capsys, monkeypatch):
     with monkeypatch.context() as patch:
         def disconnected(*args, **kwargs):
-            raise URLError("offline")
-        patch.setattr("urllib.request.OpenerDirector.open", disconnected)
+            raise OSError("offline")
+        patch.setattr("imobiliare.client.send", disconnected)
         result = invoke(["doctor", "--live", "--json"], capsys)
     assert result["exit_code"] == 4 and result["outcome"] == "network"
     assert result["error"]["next_step"] == "Check connectivity to Imobiliare.ro and retry the read once when it is available."
@@ -447,7 +440,7 @@ def test_offline_drift_envelope_describes_both_fixture_paths(sample, capsys):
         for kind, value in sample.items()
     }
     assert data["endpoints"] == resource("endpoints.json")
-    assert "search.results[].price" in data["warnings"]
+    assert "search.results[].description" in data["warnings"] and "search.results[].price" not in data["warnings"]
     assert "detail.listing.previous_price" not in data["warnings"]
 
 
@@ -539,3 +532,142 @@ def test_fields_projection_and_truncated(sample, capsys, monkeypatch):
     assert [set(row) for row in data["items"]] == [{"id", "price"}] and data["truncated"] in (True, False)
     bad = invoke([*flags[:-1], "idd"], capsys)["error"]
     assert "'idd'" in bad["message"] and "Did you mean 'id'?" in bad["next_step"]
+
+
+# ---- cookie reuse, request budget, dry run (rule 12 and 16) ---------------------------------------------------
+
+def card_doc(sample):
+    return json.loads(html.unescape(re.search(r'data-page="([^"]*)"', sample["search"]["entry"]["body"])[1]))
+
+
+def cards_page(sample, ids, page, last, total):
+    """A search page in the real Inertia shape (synthetic values) holding one card per id."""
+    doc = card_doc(sample)
+    card = doc["props"]["sections"][1]["data"]["listings"][0]
+    doc["props"]["sections"][1]["data"]["listings"] = [{**card, "id": i, "url": f"/oferta/exemplu-{i}"} for i in ids]
+    doc["props"]["searchMeta"].update(currentPage=page, lastPage=last, totalCount=total)
+    return f'<div data-page="{html.escape(json.dumps(doc), quote=True)}"></div>'.encode()
+
+
+def fake_site(monkeypatch, sample, pages, per_page, total):
+    """A fake site behind the transport: robots, `pages` search pages of `per_page` cards, any listing. Returns the list of URLs sent."""
+    sent = []
+    detail = sample["detail"]["entry"]["body"]
+
+    def send(jar, method, url, headers, body=None, *, impersonate):
+        sent.append(url)
+        if url.endswith("/robots.txt"):
+            return 200, {}, b"User-agent: *\n"
+        if "/oferta/" in url:
+            return 200, {}, detail.replace("100000001", url.rsplit("-", 1)[1]).encode()
+        number = int(url.partition("?page=")[2] or 1)
+        ids = range(number * 1000, number * 1000 + per_page)
+        return 200, {}, cards_page(sample, ids, number, pages, total)
+
+    monkeypatch.setattr("imobiliare.client.send", send)
+    return sent
+
+
+def test_details_stay_inside_the_budget_of_20(sample, capsys, monkeypatch):
+    sent = fake_site(monkeypatch, sample, pages=1, per_page=30, total=30)
+    data = invoke(["search", "--details", "--json"], capsys)["data"]
+    assert len(sent) == data["requests"] == 20 and data["budget_reached"] and data["truncated"]
+    assert data["next_cursor"] == "1:18" and len(data["items"]) == 18  # robots + page + 18 details
+    assert sum("/oferta/" in url for url in sent) == 18
+
+
+def test_all_pages_stops_at_200_and_resumes(sample, capsys, monkeypatch):
+    sent = fake_site(monkeypatch, sample, pages=250, per_page=1, total=250)
+    data = invoke(["search", "--all-pages", "--json"], capsys)["data"]
+    assert len(sent) == data["requests"] == 200 and data["next_cursor"] == "200" and not data["complete"]
+    assert data["pages"] == 199 and sent[0].endswith("/robots.txt") and sent[-1].endswith("?page=199")
+    assert all(a != b for a, b in zip(sent, sent[1:]))  # strictly one request at a time, never a repeat
+
+
+def test_budget_stop_never_saves_a_snapshot(sample, capsys, monkeypatch):
+    fake_site(monkeypatch, sample, pages=250, per_page=1, total=250)
+    result = invoke(["history", "snapshot", "--json"], capsys)
+    assert result["exit_code"] == 1 and result["error"]["code"] == "local" and result["data"]["requests"] == 200
+    assert not cli.history_path().exists()
+
+
+def test_plain_search_is_one_page(sample, capsys, monkeypatch):
+    sent = fake_site(monkeypatch, sample, pages=5, per_page=30, total=150)
+    data = invoke(["search", "--json"], capsys)["data"]
+    assert len(sent) == 2 and sent[1] == ORIGIN + "/vanzare-apartamente" and len(data["items"]) == 30
+    assert data["next_cursor"] == "2" and data["truncated"]
+
+
+def test_dry_run_sends_nothing_and_counts(sample, capsys, monkeypatch):
+    sent = fake_site(monkeypatch, sample, pages=5, per_page=30, total=150)
+    first = invoke(["search", "--all-pages", "--details", "--dry-run", "--json"], capsys)["data"]
+    assert sent == [] and first["requests"] == 0 and first["dry_run"] and first["pages_known"] is False
+    assert first["estimated_requests"] == 32 and first["budget"] == 200  # robots + first page + 30 details
+    invoke(["search", "--fresh", "--json"], capsys)  # caches robots and page 1: the page count is known now
+    sent.clear()
+    known = invoke(["search", "--all-pages", "--dry-run", "--json"], capsys)["data"]
+    assert sent == [] and known["pages_known"] and known["search_pages"] == 5 and known["estimated_requests"] == 5
+    assert invoke(["history", "snapshot", "--dry-run", "--json"], capsys)["data"]["estimated_requests"] == 5
+
+
+def entry(name, value):
+    return {"name": name, "value": value, "domain": ".www.imobiliare.ro", "path": "/", "secure": True, "expires": 4102444800}
+
+
+def test_first_run_takes_the_owner_chrome_cookies_and_keeps_rotated_ones(sample, capsys, monkeypatch):
+    monkeypatch.setattr("cli_session.jar.chrome_cookies", lambda *a, **k: [entry("datadome", "dd1"), entry("cf_clearance", "cf1")])
+    seen = []
+
+    def send(jar, method, url, headers, body=None, *, impersonate):
+        seen.append(({c.name: c.value for c in jar}, headers, impersonate))
+        jar.set_cookie(next(iter(cli_session.jar_from_entries([entry("datadome", "dd2")]))))  # DataDome rotates its cookie on a reply
+        return 200, {}, b"User-agent: *\n"
+
+    import cli_session
+    monkeypatch.setattr("imobiliare.client.send", send)
+    assert invoke(["doctor", "--live", "--json"], capsys)["ok"]
+    cookies, headers, impersonate = seen[0]
+    assert cookies == {"datadome": "dd1", "cf_clearance": "cf1"} and impersonate.startswith("chrome")
+    assert re.search(r"Chrome/\d+\.0\.0\.0", headers["User-Agent"]) and "Sec-CH-UA" in headers
+    saved = {e["name"]: e["value"] for e in cli_session.read_jar(client_cookies())}
+    assert saved == {"datadome": "dd2", "cf_clearance": "cf1"}
+    assert oct(client_cookies().stat().st_mode & 0o777) == "0o600"
+    assert invoke(["doctor", "--json"], capsys)["data"]["auth_source"] == "owner-chrome-cookies"
+
+
+def client_cookies():
+    from imobiliare.client import cookies_path
+    return cookies_path()
+
+
+def test_challenge_repeats_once_only_with_a_newer_chrome_clearance(capsys, monkeypatch):
+    chrome = [[entry("datadome", "old")], [entry("datadome", "new")], [entry("datadome", "new")]]
+    monkeypatch.setattr("cli_session.jar.chrome_cookies", lambda *a, **k: chrome.pop(0))
+    requests = fake_http(monkeypatch, [(403, {}, b"blocked"), (200, {}, b"User-agent: *\n")])
+    assert invoke(["doctor", "--live", "--json"], capsys)["ok"] and len(requests) == 2
+    monkeypatch.setattr("cli_session.jar.chrome_cookies", lambda *a, **k: [entry("datadome", "new")])
+    monkeypatch.setattr("imobiliare.client.time.time", lambda: 5000)
+    requests = fake_http(monkeypatch, [(403, {}, b"blocked")] * 2)
+    stopped = invoke(["doctor", "--live", "--json"], capsys)  # Chrome holds nothing newer than the saved jar: no repeat, cooldown
+    assert stopped["exit_code"] == 5 and len(requests) == 1
+    assert invoke(["doctor", "--live", "--json"], capsys)["outcome"] == "cooldown" and len(requests) == 1
+
+
+def test_real_shaped_cards(sample):
+    doc = card_doc(sample)
+    base = doc["props"]["sections"][1]["data"]["listings"][0]
+
+    def parse(**changes):
+        doc["props"]["sections"][1]["data"]["listings"] = [{**base, **changes}]
+        body = f'<div data-page="{html.escape(json.dumps(doc), quote=True)}"></div>'
+        return search_page({**sample["search"]["entry"], "body": body})[0][0]
+
+    row = parse()
+    assert (row["price"], row["currency"], row["rooms"], row["usable_m2"], row["floor"], row["total_floors"], row["year_built"]) == (
+        80000, "EUR", 2, 50, 2, 5, 1999)
+    assert (row["county"], row["city"], row["neighbourhood"], row["seller_type"]) == ("Example", "Example city", "Example area", "private")
+    assert row["date_created"] is None and "tracking" not in row["public_fields"] and "authorName" in row["public_fields"]
+    odd = parse(price="Preț la cerere", highlights=[{"key": "bedroom_count", "label": "o cameră"}, {"key": "usable_surface", "label": "62,42 mp"},
+                                                   {"key": "floor_number", "label": "Parter"}, {"key": "year_built", "label": "Bloc de apartamente"}])
+    assert (odd["price"], odd["rooms"], odd["usable_m2"], odd["floor"], odd["year_built"]) == (None, 1, 62.42, 0, None)
+    assert parse(price="1.250.000 lei")["price"] == 1250000 and parse(price="1.250.000 lei", tracking={})["currency"] == "RON"

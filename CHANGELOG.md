@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Requests go through `cli-session`: the owner Chrome profile's `cf_clearance` and `datadome` cookies (`IMOBILIARE_CHROME_PROFILE`), Chrome's TLS fingerprint and user agent. A challenge makes one re-read of the profile and one repeat, only when Chrome holds a newer clearance.
+- Search reads the real result-card shape (`sections[results-list]`, `searchMeta`); filters use the card fields and no longer fetch a listing page per row. `--details` is the only way to read listing pages.
+- A run is capped at 20 site requests (200 with `--all-pages` and `history snapshot`) and reports `budget_reached` with a resumable `next_cursor`; a snapshot cut by the budget is never saved. `--dry-run` prints the estimated request count. The default `--limit` is 30, the site's page size.
+
 - A 5xx answer now starts a short backoff that refuses reads with exit 4 (it used to sleep for `Retry-After` and retry). A state file with an unexpected JSON shape ends in a `local_failure` error instead of a traceback.
 
 - Generate the command inventory from CLI help and add an example configuration.

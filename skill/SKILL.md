@@ -4,8 +4,8 @@ description: "Use for any Imobiliare.ro task: search Romanian apartment, house o
 ---
 
 1. Check `command -v imobiliare`. If available, run `imobiliare doctor --json`.
-2. All site requests are anonymous public GETs. A block ends the run. Inspect the robots report and cooldown in doctor. Use `imobiliare selftest` for offline checks and add `--live` to exercise public reads when the service is available.
-3. Read `imobiliare --help` for the command list and append `--help` to any command for its exact flags. Start with one page. Use all pages only for a scoped search and check the completeness and request counts.
+2. All site requests are GETs with the owner Chrome profile's clearance cookies, read from disk (`IMOBILIARE_CHROME_PROFILE`; the cookies come from the owner having opened imobiliare.ro in that Chrome). A block ends the run. Inspect the robots report and cooldown in doctor. Use `imobiliare selftest` for offline checks and add `--live` to exercise public reads when the service is available.
+3. Read `imobiliare --help` for the command list and append `--help` to any command for its exact flags. Start with one page. Run `--dry-run` first for `--all-pages` or `--details`. A run sends at most 20 requests (200 with `--all-pages`); `budget_reached` plus `next_cursor` resumes it later. Use all pages only for a scoped search and check the completeness and request counts.
 4. Use `--json` for the envelope or `--format jsonl` or `--format csv` for rows. A missing value may reflect an absent field or an unverified upstream shape.
 5. Use local snapshots to track observed asking prices over time. Two complete snapshots with identical filters are required for a diff. The local history begins with the first successful observation.
 

@@ -295,12 +295,56 @@ def warn_optional(fields, prefix, warnings):
                 warnings.add(f"{prefix}.{field}")
 
 
+def lead(label):
+    found = re.match(r"\d[\d.,]*", label) if isinstance(label, str) else None
+    return number(found[0], thousands=True) if found else None
+
+
+def card(node):
+    """Flatten a search result card (display strings and an analytics block) into the fields listing_row reads. shortcut: only the
+    highlights seen on apartment sale cards (rooms, surface, floor, year) are mapped, upgrade when other kinds are captured."""
+    if not isinstance(node, dict):
+        return node
+    facts = {h.get("key"): h.get("label") for h in node.get("highlights") or [] if isinstance(h, dict)}
+    track = dig(node, "tracking.ga4Item")
+    track = track if isinstance(track, dict) else {}
+
+    def known(value):
+        return value if isinstance(value, str) and value != "not applicable" else None
+
+    rooms = re.match(r"(o|\d+)\s+camer", facts.get("bedroom_count") or "", re.I)
+    floors = re.search(r"/\s*(\d+)", facts.get("floor_number") or "")
+    year = re.match(r"\d{4}\b", facts.get("year_built") or "")
+    shown = node.get("price")
+    currency = dig(node, "tracking.currency") or ("EUR" if "€" in str(shown) else "RON" if re.search(r"lei|ron", str(shown), re.I) else None)
+    county = known(track.get("propertyCounty"))
+    place = [part.strip() for part in str(node.get("location") or "").rsplit(",", 1)]  # "Area, City": the display text keeps the diacritics
+    derived = {"price": lead(shown), "currency": currency, "rooms": rooms and (1 if rooms[1].lower() == "o" else int(rooms[1])),
+               "usable_m2": lead(facts.get("usable_surface")), "floor": facts.get("floor_number"),
+               "total_floors": floors and int(floors[1]), "year_built": year and int(year[0]),
+               "county": county and re.sub(r"^Judetul\s+", "", county), "city": place[1] if len(place) > 1 else known(track.get("propertyCity")),
+               "neighbourhood": place[0] if len(place) > 1 else known(track.get("propertyArea")), "seller_type": known(track.get("sellerType"))}
+    # createdAt is a relative label ("Azi", "Ieri"), not a date
+    return {**{k: v for k, v in node.items() if k != "createdAt"}, **{k: v for k, v in derived.items() if v is not None}}
+
+
+def results_list(props):
+    for section in props.get("sections") or []:
+        if isinstance(section, dict) and section.get("type") == "results-list":
+            return dig(section, "data.listings")
+    return None
+
+
 def search_page(entry, *, warnings=None):
     page = Page(entry)
     props = page.props if isinstance(page.props, dict) else {}
     containers = [props]
     payload_rows = None
-    for root in (props, dig(props, "search"), dig(props, "data")):
+    listings = results_list(props)
+    if isinstance(listings, list):
+        payload_rows = [card(node) for node in listings]
+        containers.insert(0, props.get("searchMeta"))
+    for root in (props, dig(props, "search"), dig(props, "data")) if payload_rows is None else ():
         if not isinstance(root, dict):
             continue
         if root is not props:
@@ -401,18 +445,31 @@ def search(client, options, filters, *, snapshot=False):
     first_page, offset = (1, 0) if snapshot else options.cursor
     page_number = first_page
     seen, items, observed_versions = set(), [], set()
-    total_seen = None
+    total_seen, parsed = None, 0
     warnings = set()
     fetch_details = getattr(options, "details", False)
-    filtering = any(value is not None for value in filters.values())
     all_pages = snapshot or options.all_pages
     limit = None if snapshot else options.limit
+
+    def outcome(cursor, complete, limited=False, budget=False):
+        return {"items": items[:limit], "site_total": total_seen, "unique_listings": len(seen),
+                "pages": parsed, "next_cursor": cursor, "complete": complete, "limited": limited,
+                "budget_reached": budget, "web_versions": sorted(observed_versions), "source_url": base, "warnings": sorted(warnings)}
+
+    def out_of_budget(cursor):
+        if snapshot:  # a snapshot is saved only when complete
+            raise Failure(1, "local", f"Request budget of {client.budget} used up before the snapshot was complete")
+        return outcome(cursor, False, budget=True)
+
     while True:
         url = base if page_number == 1 else f"{base}?page={page_number}"
+        if page_number > first_page and client.requests >= client.budget:
+            return out_of_budget(str(page_number))
         entry = client.get(url, fresh=snapshot or options.fresh)
         if entry["status"] in (404, 410):
             raise Failure(4, "search_route_missing", "The public search route was not found")
         rows, (link, total, last, current, has_next), version = search_page(entry, warnings=warnings)
+        parsed += 1
         if version is not None:
             observed_versions.add(str(version))
         if current is not None and current != page_number:
@@ -431,7 +488,9 @@ def search(client, options, filters, *, snapshot=False):
         if offset and offset >= len(new):
             raise Failure(4, "pagination_unverified", "Cursor offset exceeds the current page")
         for index, row in enumerate(new[offset:], offset):
-            if fetch_details or filtering:
+            if fetch_details:
+                if client.requests >= client.budget:
+                    return out_of_budget(f"{page_number}:{index}")
                 detailed = client.get(row["source_url"], fresh=snapshot or options.fresh)
                 if detailed["status"] in (404, 410):
                     raise Failure(4, "listing_disappeared", f"Listing {row['id']} disappeared during search", True)
@@ -447,10 +506,7 @@ def search(client, options, filters, *, snapshot=False):
             if matches(row, filters):
                 items.append(row)
                 if limit is not None and len(items) >= limit and index + 1 < len(new):
-                    return {"items": items, "site_total": total_seen, "unique_listings": len(seen),
-                            "pages": page_number - first_page + 1, "next_cursor": f"{page_number}:{index + 1}",
-                            "complete": False, "limited": True, "web_versions": sorted(observed_versions),
-                            "source_url": base, "warnings": sorted(warnings)}
+                    return outcome(f"{page_number}:{index + 1}", False, limited=True)
         offset = 0
         has_more = bool(link) or has_next is True or (last is not None and page_number < last)
         known_end = has_next is False or (last is not None and page_number >= last)
@@ -471,9 +527,7 @@ def search(client, options, filters, *, snapshot=False):
             if not known_end or (total_seen is not None and first_page == 1 and len(seen) != total_seen):
                 raise Failure(4, "pagination_unverified", "Cannot verify the end or reconcile the listing total")
         if not has_more or not all_pages or (limit is not None and len(items) >= limit):
-            return {"items": items[:limit], "site_total": total_seen, "unique_listings": len(seen),
-                    "pages": page_number - first_page + 1, "next_cursor": str(page_number + 1) if has_more else None,
-                    "complete": known_end and not has_more and (limit is None or len(items) <= limit),
-                    "limited": has_more and limit is not None and len(items) >= limit, "web_versions": sorted(observed_versions),
-                    "source_url": base, "warnings": sorted(warnings)}
+            return outcome(str(page_number + 1) if has_more else None,
+                           known_end and not has_more and (limit is None or len(items) <= limit),
+                           limited=has_more and limit is not None and len(items) >= limit)
         page_number += 1
