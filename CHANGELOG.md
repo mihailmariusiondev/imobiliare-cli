@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A 403 or 429 whose page was cut half-way starts the cool-down like a whole one: it was a retryable network error, and the next request went out at once.
 - Land cards carry `land_m2` (the site's `land_area`), so `--min-surface` and `--max-surface` no longer empty a land search. A house's plot no longer passes for its surface, nor gives its price per m².
 - A price bound compares only ads in EUR unless `--currency` says otherwise (95,000 RON passed for 95,000 EUR). `unverified` counts ads left out because they do not state a filtered field.
 - A new or removed ad during `search --all-pages` or `--details` no longer discards the rows already read; the result says `truncated`, with a null `next_cursor` when there is no page to resume at. An ad taken down during `--details` is marked `not_found`, also in CSV. Snapshots stay strict.
