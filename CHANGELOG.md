@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `diff` and `history` carry `truncated` and `next_cursor` like `search`.
+- The "Did you mean" of a usage error comes from `cli-session` and only corrects one slip (one letter added, missing or changed, or two neighbours swapped).
+
 - Requests go through `cli-session`: the cookies your own Chrome already holds for the site (`IMOBILIARE_CHROME_PROFILE`). A refused request makes one re-read of the profile and one repeat, only when Chrome holds newer cookies.
 - Search reads the real result-card shape (`sections[results-list]`, `searchMeta`); filters use the card fields and no longer fetch a listing page per row. `--details` is the only way to read listing pages.
 - A run is capped at 20 site requests (200 with `--all-pages` and `history snapshot`) and reports `budget_reached` with a resumable `next_cursor`; a snapshot cut by the budget is never saved. `--dry-run` prints the estimated request count. The default `--limit` is 30, the site's page size.

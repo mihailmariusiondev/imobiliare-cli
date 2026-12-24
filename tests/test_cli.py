@@ -671,3 +671,9 @@ def test_real_shaped_cards(sample):
                                                    {"key": "floor_number", "label": "Parter"}, {"key": "year_built", "label": "Bloc de apartamente"}])
     assert (odd["price"], odd["rooms"], odd["usable_m2"], odd["floor"], odd["year_built"]) == (None, 1, 62.42, 0, None)
     assert parse(price="1.250.000 lei")["price"] == 1250000 and parse(price="1.250.000 lei", tracking={})["currency"] == "RON"
+
+
+def test_stored_lists_say_they_are_whole(capsys):
+    for argv, outcome in ((["diff", "--county", "Bihor"], "not_found"), (["history", "show", "123"], "not_found")):
+        env = invoke(["--json", *argv], capsys)
+        assert (env["outcome"], env["data"]["truncated"], env["data"]["next_cursor"]) == (outcome, False, None)

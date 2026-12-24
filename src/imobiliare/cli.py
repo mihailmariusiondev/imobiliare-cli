@@ -6,9 +6,10 @@ from importlib.metadata import version
 import json
 import math
 import re
-import shlex
 import sqlite3
 import sys
+
+from cli_session.cli import hint
 
 from .client import BUDGET, BUDGET_ALL, Client, Failure, ROBOTS, config_path, max_age, parse_age, public_url, read_json, stamp
 from .drift import drift
@@ -35,29 +36,6 @@ ERROR_NEXT = {
 
 
 ARGV = []  # the arguments being parsed: a usage error's hint quotes them with the typo fixed
-
-
-def hint(parser, argv, message):
-    """next_step of an argparse error: the full corrected command when a valid word is close to the bad one, else the --help to run.
-    Same function as cli_session.cli.hint (this CLI does not depend on cli-session). shortcut: reads argparse's private _actions."""
-    sub, path = parser, [parser.prog]
-    for tok in argv:
-        for a in sub._actions:
-            if isinstance(a, argparse._SubParsersAction) and tok in a.choices:
-                sub = a.choices[tok]
-                path.append(tok)
-                break
-    bad = re.match(r"unrecognized arguments: (\S+)", message) or re.search(r"invalid choice: '([^']*)'", message)
-    if bad:
-        word = bad[1].split("=")[0]
-        if word.startswith("-"):
-            pool = [s for a in sub._actions for s in a.option_strings]
-        else:
-            pool = re.sub(r"['\"]", "", (re.search(r"choose from (.*)\)", message) or [None, ""])[1]).split(", ")
-        close = difflib.get_close_matches(word, pool, 1, 0.6)
-        if close:
-            return "Did you mean `%s`?" % shlex.join([parser.prog] + [close[0] + t[len(word):] if t.split("=")[0] == word else t for t in argv])
-    return f"Run `{' '.join(path)} --help`."
 
 
 class Parser(argparse.ArgumentParser):
@@ -369,6 +347,8 @@ def main(argv=None):
         data, outcome = run(parsed, client)
         if getattr(parsed, "fields", None):
             data["items"] = project(data["items"], parsed.fields)
+        if parsed.command in ("search", "diff", "history"):  # diff and history show read everything stored
+            data = {**data, "truncated": data.get("truncated", False), "next_cursor": data.get("next_cursor")}
         error, status = None, 0
         if outcome == "selftest_failed":
             status = 4
