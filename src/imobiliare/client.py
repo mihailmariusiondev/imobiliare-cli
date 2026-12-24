@@ -202,7 +202,8 @@ class Client:
                 raise Failure(4, "upstream", f"Imobiliare.ro server-error backoff until {backoff['until_utc']}", True)
             path = self.cache_path(url)
             cached = read_json(path)
-            if not fresh and self.age and cached and time.time() - cached["retrieved_at"] <= self.age:
+            age = 86400 if url == ROBOTS and self.age else self.age  # rules change rarely: a read per run only made it slower
+            if not fresh and age and cached and time.time() - cached["retrieved_at"] <= age:
                 return cached
 
             try:

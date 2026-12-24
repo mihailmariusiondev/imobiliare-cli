@@ -229,7 +229,7 @@ def listing_row(node, url, utc):
             validate = string
         row[key] = first(node, aliases, validate)
     row["price_per_m2_source"] = "published" if row["price_per_m2"] is not None else None
-    area = row["usable_m2"] or row["land_m2"]
+    area = priced_area(row)
     if row["price_per_m2"] is None and row["price"] is not None and area and area > 0:
         row["price_per_m2"] = round(row["price"] / area, 2)
         row["price_per_m2_source"] = "computed"
@@ -242,6 +242,11 @@ def listing_row(node, url, utc):
         row["description"] = html.unescape(row["description"])
     row["public_fields"] = sanitized(node)
     return row
+
+
+def priced_area(row):
+    """The area a price per m² refers to. An ad with rooms is a building: its land says nothing about it."""
+    return row["usable_m2"] or (None if row["rooms"] else row["land_m2"])
 
 
 def objects(values):
@@ -284,7 +289,8 @@ def pagination(containers, page, warnings):
     next_link = next((url for url, rel in page.links if "next" in rel), meta.get("next"))
     fields = {"next": next_link, "total": meta.get("total"), "last": meta.get("last"),
               "current": meta.get("current"), "has_next": meta.get("has_next")}
-    warn_optional(fields, "search.pagination", warnings)
+    known = fields["last"] is not None and fields["current"] is not None  # then a missing next link is no gap
+    warn_optional({k: v for k, v in fields.items() if not (known and k in ("next", "has_next"))}, "search.pagination", warnings)
     return tuple(fields.values())
 
 
@@ -302,7 +308,7 @@ def lead(label):
 
 def card(node):
     """Flatten a search result card (display strings and an analytics block) into the fields listing_row reads. shortcut: only the
-    highlights seen on apartment sale cards (rooms, surface, floor, year) are mapped, upgrade when other kinds are captured."""
+    highlights seen on sale cards (rooms, surface, land, floor, year) are mapped, upgrade when rent cards show others."""
     if not isinstance(node, dict):
         return node
     facts = {h.get("key"): h.get("label") for h in node.get("highlights") or [] if isinstance(h, dict)}
@@ -320,7 +326,7 @@ def card(node):
     county = known(track.get("propertyCounty"))
     place = [part.strip() for part in str(node.get("location") or "").rsplit(",", 1)]  # "Area, City": the display text keeps the diacritics
     derived = {"price": lead(shown), "currency": currency, "rooms": rooms and (1 if rooms[1].lower() == "o" else int(rooms[1])),
-               "usable_m2": lead(facts.get("usable_surface")), "floor": facts.get("floor_number"),
+               "usable_m2": lead(facts.get("usable_surface")), "land_m2": lead(facts.get("land_area")), "floor": facts.get("floor_number"),
                "total_floors": floors and int(floors[1]), "year_built": year and int(year[0]),
                "county": county and re.sub(r"^Judetul\s+", "", county), "city": place[1] if len(place) > 1 else known(track.get("propertyCity")),
                "neighbourhood": place[0] if len(place) > 1 else known(track.get("propertyArea")), "seller_type": known(track.get("sellerType"))}
@@ -416,6 +422,8 @@ def slug(value):
 
 
 def search_url(options):
+    if options.city and not options.county:
+        raise Failure(2, "usage", "--city needs --county: the site has no page for a town alone (example: --county Bihor --city Oradea)")
     path = f"/{TRANSACTIONS[options.transaction]}-{CATEGORIES[options.category]}"
     if options.county:
         county = slug(options.county)
@@ -425,7 +433,11 @@ def search_url(options):
     return ORIGIN + path
 
 
-def matches(row, filters):
+def matches(row, filters, land=False):
+    """True, False, or None when the ad does not say what a filter asks (and no other filter rules it out)."""
+    if filters["currency"] is None and (filters["min_price"], filters["max_price"]) != (None, None):
+        filters = {**filters, "currency": "EUR"}  # 100000 RON is not 100000 EUR
+    unknown = False
     for name, field, compare in (
         ("min_price", "price", lambda a, b: a >= b), ("max_price", "price", lambda a, b: a <= b),
         ("min_surface", "usable_m2", lambda a, b: a >= b), ("max_surface", "usable_m2", lambda a, b: a <= b),
@@ -433,11 +445,15 @@ def matches(row, filters):
         ("seller", "seller_type", lambda a, b: a == b), ("currency", "currency", lambda a, b: a.upper() == b),
     ):
         wanted, actual = filters[name], row[field]
-        if field == "usable_m2" and actual is None:
-            actual = row["land_m2"]
-        if wanted is not None and (actual is None or not compare(actual, wanted)):
+        if field == "usable_m2" and land:
+            actual = row["land_m2"] or actual
+        if wanted is None:
+            continue
+        if actual is None:
+            unknown = True
+        elif not compare(actual, wanted):
             return False
-    return True
+    return None if unknown else True
 
 
 def search(client, options, filters, *, snapshot=False):
@@ -445,15 +461,17 @@ def search(client, options, filters, *, snapshot=False):
     first_page, offset = (1, 0) if snapshot else options.cursor
     page_number = first_page
     seen, items, observed_versions = set(), [], set()
-    total_seen, parsed = None, 0
+    total_seen, parsed, unverified = None, 0, 0
     warnings = set()
+    if filters["currency"] is None and (filters["min_price"], filters["max_price"]) != (None, None):
+        warnings.add("filter.price: compared in EUR, ads in RON left out (pass --currency RON for those)")
     fetch_details = getattr(options, "details", False)
     all_pages = snapshot or options.all_pages
     limit = None if snapshot else options.limit
 
     def outcome(cursor, complete, limited=False, budget=False):
         return {"items": items[:limit], "site_total": total_seen, "unique_listings": len(seen),
-                "pages": parsed, "next_cursor": cursor, "complete": complete, "limited": limited,
+                "unverified": unverified, "pages": parsed, "next_cursor": cursor, "complete": complete and not shifted, "limited": limited,
                 "budget_reached": budget, "web_versions": sorted(observed_versions), "source_url": base, "warnings": sorted(warnings)}
 
     def out_of_budget(cursor):
@@ -461,12 +479,16 @@ def search(client, options, filters, *, snapshot=False):
             raise Failure(1, "local", f"Request budget of {client.budget} used up before the snapshot was complete")
         return outcome(cursor, False, budget=True)
 
+    shifted = False
     while True:
         url = base if page_number == 1 else f"{base}?page={page_number}"
         if page_number > first_page and client.requests >= client.budget:
             return out_of_budget(str(page_number))
         entry = client.get(url, fresh=snapshot or options.fresh)
         if entry["status"] in (404, 410):
+            if page_number > first_page and not snapshot:
+                warnings.add(f"search.pagination: page {page_number} is gone, the list changed while it was read")
+                return outcome(None, False)
             raise Failure(4, "search_route_missing", "The public search route was not found")
         rows, (link, total, last, current, has_next), version = search_page(entry, warnings=warnings)
         parsed += 1
@@ -476,7 +498,10 @@ def search(client, options, filters, *, snapshot=False):
             raise Failure(4, "pagination_unverified", "Search returned a different page number")
         if total is not None:
             if total_seen is not None and total_seen != total:
-                raise Failure(4, "pagination_unverified", "Reported total changed during pagination")
+                if snapshot:
+                    raise Failure(4, "pagination_unverified", "Reported total changed during pagination")
+                warnings.add("search.pagination.total: changed while the list was read, an ad may be missing")
+                shifted = True  # the counts can match again with an ad never read
             total_seen = total
         new = []
         for row in rows:
@@ -484,6 +509,9 @@ def search(client, options, filters, *, snapshot=False):
                 seen.add(row["id"])
                 new.append(row)
         if page_number > first_page and not new:
+            if not snapshot:
+                warnings.add(f"search.pagination: page {page_number} brought nothing new, the list changed while it was read")
+                return outcome(str(page_number), False)
             raise Failure(4, "pagination_unverified", "Search returned an empty or repeated continuation page")
         if offset and offset >= len(new):
             raise Failure(4, "pagination_unverified", "Cursor offset exceeds the current page")
@@ -492,18 +520,25 @@ def search(client, options, filters, *, snapshot=False):
                 if client.requests >= client.budget:
                     return out_of_budget(f"{page_number}:{index}")
                 detailed = client.get(row["source_url"], fresh=snapshot or options.fresh)
-                if detailed["status"] in (404, 410):
+                gone = detailed["status"] in (404, 410)
+                if gone and snapshot:
                     raise Failure(4, "listing_disappeared", f"Listing {row['id']} disappeared during search", True)
-                detail, _ = detail_page(detailed, warnings=warnings)
                 summary = row
-                row = {key: detail[key] if detail[key] is not None else summary[key] for key in ROW_FIELDS}
-                row["public_fields"] = {**summary["public_fields"], **detail["public_fields"]}
+                if gone:
+                    row = {**summary, "not_found": True}
+                    warnings.add("detail.listing: ads marked not_found were taken down during the search, only their card is shown")
+                else:
+                    detail, _ = detail_page(detailed, warnings=warnings)
+                    row = {key: detail[key] if detail[key] is not None else summary[key] for key in ROW_FIELDS}
+                    row["public_fields"] = {**summary["public_fields"], **detail["public_fields"]}
                 if row["price_per_m2_source"] == "computed" or row["price_per_m2"] is None:
-                    area = row["usable_m2"] or row["land_m2"]
+                    area = priced_area(row)
                     if row["price"] is not None and area and area > 0:
                         row["price_per_m2"] = round(row["price"] / area, 2)
                         row["price_per_m2_source"] = "computed"
-            if matches(row, filters):
+            match = matches(row, filters, options.category == "land")
+            unverified += match is None
+            if match:
                 items.append(row)
                 if limit is not None and len(items) >= limit and index + 1 < len(new):
                     return outcome(f"{page_number}:{index + 1}", False, limited=True)
@@ -525,7 +560,10 @@ def search(client, options, filters, *, snapshot=False):
             has_more = len(seen) < total_seen
         if not has_more and all_pages:
             if not known_end or (total_seen is not None and first_page == 1 and len(seen) != total_seen):
-                raise Failure(4, "pagination_unverified", "Cannot verify the end or reconcile the listing total")
+                if snapshot or not known_end:
+                    raise Failure(4, "pagination_unverified", "Cannot verify the end or reconcile the listing total")
+                warnings.add(f"search.pagination.total: the site says {total_seen}, {len(seen)} were read")
+                return outcome(None, False)
         if not has_more or not all_pages or (limit is not None and len(items) >= limit):
             return outcome(str(page_number + 1) if has_more else None,
                            known_end and not has_more and (limit is None or len(items) <= limit),

@@ -245,7 +245,7 @@ def run(options, client):
     if snapshot:
         data["snapshot_id"] = save_snapshot(database, scope, started, stamp(), data["items"])
     data["requests"] = client.requests
-    data["truncated"] = data.get("next_cursor") is not None
+    data["truncated"] = not data["complete"]
     return data, "ok" if data["items"] else "empty" if data["complete"] else "partial"
 
 
@@ -320,6 +320,8 @@ def export_rows(rows, output_format, options):
             print(json.dumps(row, ensure_ascii=False))
         return
     names = ROW_FIELDS
+    if options.command == "search":
+        names = (*ROW_FIELDS, "not_found")  # an ad taken down during --details
     if options.command == "diff":
         names = ("id", "change", "source_url", "retrieved_utc", "before", "after")
     if options.command == "history" and options.history_command == "show":

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Land cards carry `land_m2` (the site's `land_area`), so `--min-surface` and `--max-surface` no longer empty a land search. A house's plot no longer passes for its surface, nor gives its price per m².
+- A price bound compares only ads in EUR unless `--currency` says otherwise (95,000 RON passed for 95,000 EUR). `unverified` counts ads left out because they do not state a filtered field.
+- A new or removed ad during `search --all-pages` or `--details` no longer discards the rows already read; the result says `truncated`, with a null `next_cursor` when there is no page to resume at. An ad taken down during `--details` is marked `not_found`, also in CSV. Snapshots stay strict.
+- `--city` without `--county` is a usage error (it ended as HTTP 301). robots.txt is read once a day. No warning for a missing next link when the page number and the last page are known.
+
 - `diff` and `history` carry `truncated` and `next_cursor` like `search`.
 - The "Did you mean" of a usage error comes from `cli-session` and only corrects one slip (one letter added, missing or changed, or two neighbours swapped).
 

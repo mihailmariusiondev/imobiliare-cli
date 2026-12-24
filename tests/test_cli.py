@@ -1,4 +1,6 @@
+import csv
 import html
+import io
 import json
 from pathlib import Path
 import re
@@ -13,7 +15,7 @@ from imobiliare import cli
 from imobiliare.client import Client, Failure, ORIGIN, ROBOTS, public_url
 from imobiliare.drift import resource
 from imobiliare.history import compare, observations, save_snapshot, scope_key
-from imobiliare.site import detail_page, search_page
+from imobiliare.site import detail_page, matches, search_page
 
 
 @pytest.fixture(autouse=True)
@@ -181,6 +183,83 @@ def test_paging_and_cursor(sample, capsys, monkeypatch):
     assert [item["id"] for item in rest["items"]] == ["2", "3"]
     assert rest["complete"] and rest["pages"] == 2 and rest["site_total"] == 3
     assert requests[-1].full_url.endswith("?page=2")
+
+
+def test_a_list_that_changes_while_it_is_read_keeps_its_rows(sample, capsys, monkeypatch):
+    entry = sample["search"]["entry"]
+    nodes = [{"url": f"/oferta/exemplu-{n}"} for n in (1, 2, 3)]
+    robots = (200, {}, b"User-agent: *\n")
+    grown = [robots, response(page_with(entry, nodes[:2], 1, 2, 3)), response(page_with(entry, nodes[2:], 2, 2, 4))]
+    fake_http(monkeypatch, list(grown))
+    data = invoke(["--json", "search", "--all-pages", "--fresh"], capsys)["data"]
+    assert len(data["items"]) == 3 and not data["complete"] and any("changed" in w for w in data["warnings"])
+    fake_http(monkeypatch, [response(page_with(entry, nodes[:2], 1, 2, 3)), (404, {}, b"gone")])
+    data = invoke(["--json", "search", "--all-pages", "--fresh"], capsys)["data"]
+    assert len(data["items"]) == 2 and data["truncated"] and data["next_cursor"] is None and any("page 2 is gone" in w for w in data["warnings"])
+    fake_http(monkeypatch, grown[1:])  # a snapshot stays strict: a wrong one would show up as price changes later
+    assert invoke(["--json", "history", "snapshot"], capsys)["error"]["code"] == "pagination_unverified"
+
+
+def test_an_ad_taken_down_during_details_is_marked_not_fatal(sample, capsys, monkeypatch):
+    entry = sample["search"]["entry"]
+    page = page_with(entry, [{"url": "/oferta/exemplu-1", "price": 900}, {"url": "/oferta/exemplu-100000001"}], 1, 1, 2)
+    fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), response(page), (404, {}, b"gone"), response(sample["detail"]["entry"])])
+    items = invoke(["--json", "search", "--details"], capsys)["data"]["items"]
+    assert [(i["id"], i.get("not_found")) for i in items] == [("1", True), ("100000001", None)] and items[0]["price"] == 900
+
+
+def test_csv_of_an_ad_taken_down_during_details(sample, capsys, monkeypatch):
+    page = page_with(sample["search"]["entry"], [{"url": "/oferta/exemplu-1", "price": 900}, {"url": "/oferta/exemplu-100000001"}], 1, 1, 2)
+    fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), response(page), (404, {}, b"gone"), response(sample["detail"]["entry"])])
+    assert cli.main(["search", "--details", "--format", "csv"]) == 0
+    rows = list(csv.DictReader(io.StringIO(capsys.readouterr().out)))
+    assert [(row["id"], row["not_found"]) for row in rows] == [("1", "True"), ("100000001", "")]
+
+
+def test_a_total_that_does_not_match_is_truncated(sample, capsys, monkeypatch):
+    page = page_with(sample["search"]["entry"], [{"url": "/oferta/exemplu-1"}, {"url": "/oferta/exemplu-2"}], 1, 1, 3)
+    fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), response(page)])
+    data = invoke(["--json", "search", "--all-pages"], capsys)["data"]
+    assert len(data["items"]) == 2 and any("the site says 3, 2 were read" in w for w in data["warnings"])
+    assert (data["complete"], data["truncated"], data["next_cursor"]) == (False, True, None)
+
+
+def test_a_list_that_shrinks_is_never_complete(sample, capsys, monkeypatch):
+    entry, ad = sample["search"]["entry"], lambda n: {"url": f"/oferta/exemplu-{n}"}
+    first, second = page_with(entry, [ad(1), ad(2)], 1, 2, 4), page_with(entry, [ad(4)], 2, 2, 3)  # ad 1 went, ad 3 moved to the page already read
+    fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), response(first), response(second)])
+    data = invoke(["--json", "search", "--all-pages"], capsys)["data"]
+    assert (len(data["items"]), data["complete"], data["truncated"]) == (3, False, True)
+
+
+def test_filters_do_not_mix_currencies_or_house_and_land(sample, capsys, monkeypatch):
+    nodes = [{"url": "/oferta/eur-1", "price": 95000, "currency": "EUR", "usableArea": 90},
+             {"url": "/oferta/ron-2", "price": 95000, "currency": "RON", "usableArea": 90},
+             {"url": "/oferta/unknown-3", "price": 95000, "currency": "EUR", "rooms": 3, "highlights": []}]
+    entry = page_with(sample["search"]["entry"], nodes, 1, 1, 3)
+    fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), response(entry)])
+    ids = lambda data: [i["id"] for i in data["items"]]  # noqa: E731
+    data = invoke(["--json", "search", "--max-price", "100000"], capsys)["data"]
+    assert ids(data) == ["1", "3"] and any("EUR" in w for w in data["warnings"])
+    assert ids(invoke(["--json", "search", "--max-price", "100000", "--currency", "RON"], capsys)["data"]) == ["2"]
+    data = invoke(["--json", "search", "--min-surface", "50"], capsys)["data"]
+    assert ids(data) == ["1", "2"] and data["unverified"] == 1  # an ad that does not say its surface is counted, not lost in silence
+
+
+def test_town_without_county_is_a_usage_error(capsys):
+    env = invoke(["--json", "search", "--city", "Oradea"], capsys)
+    assert env["exit_code"] == 2 and "--county" in env["error"]["message"] and env["data"]["requests"] == 0
+
+
+def test_robots_rules_are_kept_a_day(sample, capsys, monkeypatch):
+    clock = [1_000_000.0]
+    monkeypatch.setattr("imobiliare.client.time.time", lambda: clock[0])
+    page = response(page_with(sample["search"]["entry"], [{"url": "/oferta/exemplu-1"}], 1, 1, 1))
+    sent = fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), page, page, (200, {}, b"User-agent: *\n"), page])
+    for hours, total in ((0, 2), (2, 3), (25, 5)):
+        clock[0] = 1_000_000.0 + hours * 3600
+        assert invoke(["--json", "search"], capsys)["exit_code"] == 0
+        assert len(sent) == total
 
 
 def test_empty_and_missing(sample, capsys, monkeypatch):
@@ -667,6 +746,11 @@ def test_real_shaped_cards(sample):
         80000, "EUR", 2, 50, 2, 5, 1999)
     assert (row["county"], row["city"], row["neighbourhood"], row["seller_type"]) == ("Example", "Example city", "Example area", "private")
     assert row["date_created"] is None and "tracking" not in row["public_fields"] and "authorName" in row["public_fields"]
+    land = parse(price="30.000 €", highlights=[{"key": "land_area", "label": "12.500 mp teren"}, {"key": "land_type", "label": "Example"}])
+    assert (land["land_m2"], land["usable_m2"], land["price_per_m2"]) == (12500, None, 2.4)
+    assert matches(land, {**dict.fromkeys(cli.FILTERS), "min_surface": 10000}, land=True)
+    house = parse(highlights=[{"key": "bedroom_count", "label": "3 camere"}, {"key": "land_area", "label": "600 mp teren"}])
+    assert matches(house, {**dict.fromkeys(cli.FILTERS), "min_surface": 200}) is None and house["price_per_m2"] is None
     odd = parse(price="Preț la cerere", highlights=[{"key": "bedroom_count", "label": "o cameră"}, {"key": "usable_surface", "label": "62,42 mp"},
                                                    {"key": "floor_number", "label": "Parter"}, {"key": "year_built", "label": "Bloc de apartamente"}])
     assert (odd["price"], odd["rooms"], odd["usable_m2"], odd["floor"], odd["year_built"]) == (None, 1, 62.42, 0, None)
