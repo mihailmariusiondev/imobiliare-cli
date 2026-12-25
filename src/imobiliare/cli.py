@@ -21,7 +21,7 @@ FILTERS = ("min_price", "max_price", "rooms", "min_surface", "max_surface", "flo
 NEXT = {
     1: "Check the local paths in imobiliare doctor --json.",
     2: "Run imobiliare --help or the subcommand's --help.",
-    3: "This tool only uses anonymous public reads.",
+    3: "Open imobiliare.ro in the Chrome this tool takes its cookies from (IMOBILIARE_CHROME_PROFILE), then run it again.",
     4: "Check the route and imobiliare drift before relying on results.",
     5: "Inspect robots rules and the cooldown in imobiliare doctor --json.",
 }
@@ -112,7 +112,7 @@ def cursor(value):
 
 def make_parser():
     root = Parser(prog="imobiliare", description="Read public Imobiliare.ro listings.", formatter_class=argparse.RawDescriptionHelpFormatter,
-                  epilog="Exit codes: 0 ok, empty or not found; 1 local failure; 2 usage; 3 not used (anonymous reads); 4 upstream or page shape changed; 5 blocked or cooling down")
+                  epilog="Exit codes: 0 ok, empty or not found; 1 local failure; 2 usage; 3 the site asks for a sign-in; 4 upstream or page shape changed; 5 blocked or cooling down")
     adjacent_options(root)
     commands = root.add_subparsers(dest="command", required=True)
 
@@ -326,7 +326,7 @@ def export_rows(rows, output_format, options):
         names = ("id", "change", "source_url", "retrieved_utc", "before", "after")
     if options.command == "history" and options.history_command == "show":
         names = ("snapshot_id", "observed_utc", *ROW_FIELDS)
-    writer = csv.DictWriter(sys.stdout, fieldnames=names)
+    writer = csv.DictWriter(sys.stdout, fieldnames=getattr(options, "fields", None) or names)
     writer.writeheader()
     for row in rows:
         writer.writerow({key: json.dumps(value, ensure_ascii=False) if isinstance(value, (list, dict))
@@ -334,7 +334,16 @@ def export_rows(rows, output_format, options):
 
 
 def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
+    try:
+        status = execute(sys.argv[1:] if argv is None else argv)
+        sys.stdout.flush()
+        return status
+    except BrokenPipeError:
+        sys.stdout = open("/dev/null", "w", encoding="utf-8")  # no second flush of the closed pipe at shutdown
+        return 1
+
+
+def execute(argv):
     machine = "--json" in argv
     client = None
     parsed = None
@@ -368,7 +377,7 @@ def main(argv=None):
             message = f"imobiliare {command}: {message}"
         error = {"code": exc.code, "message": message, "retryable": exc.retryable,
                  "write_happened": False, "next_step": getattr(exc, "next_step", None) or ERROR_NEXT.get(exc.code, NEXT[status])}
-    except (OSError, ValueError, sqlite3.Error) as exc:
+    except (OSError, TypeError, ValueError, sqlite3.Error) as exc:
         status, outcome = 1, "local_failure"
         data = {"requests": client.requests if client else 0}
         error = {"code": outcome, "message": f"Local state or output error ({type(exc).__name__})",

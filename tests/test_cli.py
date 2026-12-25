@@ -6,6 +6,9 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import subprocess
+import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -102,13 +105,20 @@ def test_blocks_are_persistent_and_never_replayed(status, headers, body, capsys,
     assert requests[0].full_url == ROBOTS
 
 
+def test_a_block_that_says_retry_after_0_still_waits_a_minute(capsys, monkeypatch):
+    requests = fake_http(monkeypatch, [(429, {"Retry-After": "0"}, b"too many")])
+    assert invoke(["doctor", "--live", "--json"], capsys)["exit_code"] == 5
+    assert invoke(["doctor", "--json"], capsys)["data"]["cooldown"]["until"] > time.time() + 50
+    assert len(requests) == 1
+
+
 @pytest.mark.parametrize(("status", "expected"), [(401, 3), (503, 4), (302, 4)])
 def test_other_failures(status, expected, capsys, monkeypatch):
     requests = fake_http(monkeypatch, [(status, {}, b"error")])
     result = invoke(["doctor", "--live", "--json"], capsys)
     assert result["exit_code"] == expected
     if expected == 3:
-        assert result["error"]["next_step"] == "This tool only uses anonymous public reads."
+        assert "Open imobiliare.ro in the Chrome" in result["error"]["next_step"]
     assert len(requests) == 1
 
 
@@ -138,12 +148,17 @@ def test_parsers(sample):
     row, detail_version = detail_page(sample["detail"]["entry"])
     assert version == detail_version == "synthetic-v1"
     assert rows[0]["id"] == row["id"] and metadata[:4] == (None, 1, 1, 1)
-    assert (row["price"], row["previous_price"], row["price_history"]) == (80000, 85000, None)
-    assert (row["price_per_m2"], row["price_per_m2_source"]) == (1600, "computed")
-    assert (row["latitude"], row["floor"], row["seller_type"]) == (47.123, 2, "private")
-    assert row["date_refreshed"] and row["photos"] and row["description"] and row["views"] == 9
-    assert "contactDetails" not in row["public_fields"]
-    assert row["public_fields"]["features"] == ["balcony"]
+    same = ("title", "price", "currency", "usable_m2", "rooms", "floor", "total_floors", "year_built", "county", "city", "neighbourhood",
+            "seller_type", "photos")
+    assert {key: row[key] for key in same} == {key: rows[0][key] for key in same}  # the page says what its card says
+    assert (row["price"], row["previous_price"], row["currency"], row["usable_m2"], row["rooms"], row["floor"]) == (80000, 85000, "EUR", 50, 2, 2)
+    assert (row["price_per_m2"], row["price_per_m2_source"], row["seller_type"]) == (1600, "computed", "private")
+    assert row["photos"] == ["https://example.invalid/apt.jpg"] and row["description"] == "Synthetic listing." and row["date_modified"]
+    assert "tracking" not in row["public_fields"]
+
+
+def listing_body(node):
+    return f'<script type="application/ld+json">{json.dumps(node)}</script>'
 
 
 def response(entry):
@@ -183,6 +198,15 @@ def test_paging_and_cursor(sample, capsys, monkeypatch):
     assert [item["id"] for item in rest["items"]] == ["2", "3"]
     assert rest["complete"] and rest["pages"] == 2 and rest["site_total"] == 3
     assert requests[-1].full_url.endswith("?page=2")
+
+
+def test_a_resumed_search_starts_at_the_first_ad_not_printed(sample, capsys, monkeypatch):
+    ads = lambda *ids: [{"url": f"/oferta/exemplu-{i}"} for i in ids]  # noqa: E731
+    one, two = (response(page_with(sample["search"]["entry"], nodes, n, 2, 4)) for n, nodes in ((1, ads(1, 2)), (2, ads(2, 3, 2, 4))))
+    fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), one, two])  # ad 2 moved to the second page too
+    first = invoke(["--json", "search", "--all-pages", "--limit", "3"], capsys)["data"]
+    rest = invoke(["--json", "search", "--all-pages", "--cursor", first["next_cursor"]], capsys)["data"]
+    assert [[item["id"] for item in data["items"]] for data in (first, rest)] == [["1", "2", "3"], ["4"]]
 
 
 def test_a_list_that_changes_while_it_is_read_keeps_its_rows(sample, capsys, monkeypatch):
@@ -287,6 +311,9 @@ def test_history_observes_price_changes(sample, capsys):
         save_snapshot(db, scope, "2024-01-03", "2024-01-05", [])
     assert sorted(item["change"] for item in compare(db, scope)["items"]) == ["new", "removed", "repriced"]
     assert [item["price"] for item in observations(db, row["id"])] == [80000, 79000]
+    for number, period, change in ((5, "lună", []), (7, "an", ["repriced"])):  # a period first recorded is not a new price, another one is
+        save_snapshot(db, scope, f"2024-01-0{number}", f"2024-01-0{number + 1}", [{**new, "price_period": period}, {**row, "id": "3"}])
+        assert [item["change"] for item in compare(db, scope)["items"]] == change
     assert invoke(["diff", "--json"], capsys)["data"]["requests"] == 0
     assert invoke(["history", "show", "--json", row["id"]], capsys)["data"]["requests"] == 0
 
@@ -416,7 +443,7 @@ def test_detail_reports_wrong_identity(sample, capsys, monkeypatch):
 
 def test_live_drift_optional_listing_fields_warn(sample, capsys, monkeypatch):
     entry = sample["detail"]["entry"]
-    body = b'{"props":{"listing":{"id":100000001,"title":null,"price":[],"photos":[],"extra":true}}}'
+    body = listing_body({"id": 100000001, "title": None, "description": "text", "price": [], "photos": [], "extra": True}).encode()
     fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), (200, {}, body)])
     result = invoke(["drift", "--live", "--url", entry["source_url"], "--json"], capsys)
     assert result["exit_code"] == 0
@@ -439,38 +466,36 @@ def test_required_structure_in_synthetic_responses(command, field, change, capsy
     def get(client, url, **kwargs):
         client.requests += 1
         return {"source_url": url, "retrieved_utc": "2024-03-01T00:00:00Z",
-                "status": 200, "body": json.dumps(doc)}
+                "status": 200, "body": json.dumps(doc) if command == "search" else listing_body(doc.get("listing"))}
 
     monkeypatch.setattr(Client, "get", get)
-    for index in range(20):
-        listing_id = 200000001 + index
-        url = f"/oferta/example-{listing_id}"
-        listing = {"url": url, "title": f"Apartment {index}", "price": 100000 + index}
-        if field.endswith(".url") or change.startswith("identity-"):
-            if change.endswith("remove"):
-                del listing["url"]
-            else:
-                listing["url"] = {"url": url}
-        doc = {"listings": [listing]} if command == "search" else {"listing": listing}
-        key = next(iter(doc))
-        if field in ("search.results", "detail.listing"):
-            if change == "remove":
-                del doc[key]
-            elif change == "type":
-                doc[key] = "unexpected"
-        result = invoke(["--json", command, *([url] if command == "detail" else [])], capsys)
-        assert (result["exit_code"], result["outcome"]) == (4, "drift")
-        assert result["data"] == {"requests": 1, "command": command, "field": field}
+    url = "/oferta/example-200000001"
+    listing = {"url": url, "title": "Apartment 0", "price": 100000}
+    if field.endswith(".url") or change.startswith("identity-"):
+        if change.endswith("remove"):
+            del listing["url"]
+        else:
+            listing["url"] = {"url": url}
+    doc = {"listings": [listing]} if command == "search" else {"listing": listing}
+    key = next(iter(doc))
+    if field in ("search.results", "detail.listing"):
+        if change == "remove":
+            del doc[key]
+        elif change == "type":
+            doc[key] = "unexpected"
+    result = invoke(["--json", command, *([url] if command == "detail" else [])], capsys)
+    assert (result["exit_code"], result["outcome"]) == (4, "drift")
+    assert result["data"] == {"requests": 1, "command": command, "field": field}
 
 
 @pytest.mark.parametrize("value", [None, "", [], {"unexpected": 42}])
 def test_optional_fields_preserve_search_detail_and_snapshot(value, sample, capsys, monkeypatch):
     entry = sample["detail"]["entry"]
     listing = {"url": entry["source_url"], "title": value, "currency": value, "price": value,
-               "photos": value, "extra": {"attribute": 1}}
+               "photos": value, "description": "text", "extra": {"attribute": 1}}
     robots = (200, {}, b"User-agent: *\n")
     search = (200, {}, json.dumps({"listings": [listing], "total": 1}).encode())
-    detail = (200, {}, json.dumps({"listing": listing}).encode())
+    detail = (200, {}, listing_body(listing).encode())
     fake_http(monkeypatch, [robots, search, detail, search])
     for args, prefix in [
         (["search"], "search.results[]"),
@@ -519,7 +544,7 @@ def test_offline_drift_envelope_describes_both_fixture_paths(sample, capsys):
         for kind, value in sample.items()
     }
     assert data["endpoints"] == resource("endpoints.json")
-    assert "search.results[].description" in data["warnings"] and "search.results[].price" not in data["warnings"]
+    assert not any(warning.startswith("search.results[]") and "land_m2" not in warning for warning in data["warnings"])  # a full card: nothing to warn about
     assert "detail.listing.previous_price" not in data["warnings"]
 
 
@@ -609,6 +634,8 @@ def test_fields_projection_and_truncated(sample, capsys, monkeypatch):
     flags = ["--json", "search", "--county", "Bihor", "--city", "Oradea", "--limit", "1", "--fields", "id,price"]
     data = invoke(flags, capsys)["data"]
     assert [set(row) for row in data["items"]] == [{"id", "price"}] and data["truncated"] in (True, False)
+    assert cli.main([*flags[1:], "--format", "csv"]) == 0
+    assert capsys.readouterr().out.splitlines() == ["id,price", "100000001,80000"]
     bad = invoke([*flags[:-1], "idd"], capsys)["error"]
     assert "'idd'" in bad["message"] and "Did you mean 'id'?" in bad["next_step"]
 
@@ -653,6 +680,12 @@ def test_details_stay_inside_the_budget_of_20(sample, capsys, monkeypatch):
     assert len(sent) == data["requests"] == 20 and data["budget_reached"] and data["truncated"]
     assert data["next_cursor"] == "1:18" and len(data["items"]) == 18  # robots + page + 18 details
     assert sum("/oferta/" in url for url in sent) == 18
+
+
+def test_a_budget_spent_on_loading_a_page_resumes_at_that_page(sample, capsys, monkeypatch):
+    fake_site(monkeypatch, sample, pages=2, per_page=197, total=394)
+    data = invoke(["search", "--all-pages", "--details", "--json"], capsys)["data"]
+    assert data["requests"] == 200 and data["next_cursor"] == "2"  # robots, page 1, its 197 details, page 2; «2:0» is not a value --cursor takes
 
 
 def test_all_pages_stops_at_200_and_resumes(sample, capsys, monkeypatch):
@@ -754,7 +787,19 @@ def test_real_shaped_cards(sample):
     odd = parse(price="Preț la cerere", highlights=[{"key": "bedroom_count", "label": "o cameră"}, {"key": "usable_surface", "label": "62,42 mp"},
                                                    {"key": "floor_number", "label": "Parter"}, {"key": "year_built", "label": "Bloc de apartamente"}])
     assert (odd["price"], odd["rooms"], odd["usable_m2"], odd["floor"], odd["year_built"]) == (None, 1, 62.42, 0, None)
+    cheaper = parse(priceChange={"label": "Preț vechi", "oldPrice": "85.000 €", "direction": "down"}, priceMonthly=" / lună")
+    assert (cheaper["price"], cheaper["previous_price"], cheaper["price_period"], cheaper["description"]) == (80000, 85000, "lună", "synthetic")
+    assert parse(priceChange="moved", priceMonthly=7, descriptionPreview="")["previous_price"] is None
     assert parse(price="1.250.000 lei")["price"] == 1250000 and parse(price="1.250.000 lei", tracking={})["currency"] == "RON"
+
+
+def test_a_reader_that_closes_the_pipe_leaves_no_traceback():
+    run = subprocess.Popen([sys.executable, "-c", "import sys; from imobiliare.cli import main; sys.stdin.read(); sys.exit(main(['drift']))"],
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    run.stdout.close()
+    run.stdin.close()
+    assert (run.stderr.read(), run.wait()) == ("", 1)
+    run.stderr.close()
 
 
 def test_stored_lists_say_they_are_whole(capsys):

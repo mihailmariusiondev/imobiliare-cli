@@ -214,7 +214,7 @@ class Client:
                 raise Failure(4, "network", "Could not reach Imobiliare.ro", True) from exc
 
             if status in (403, 429) or challenge(headers, body):
-                self.halt(f"HTTP {status} or browser challenge", retry_delay(headers, 3600 if status == 429 else 21600))
+                self.halt(f"HTTP {status} or browser challenge", max(60, retry_delay(headers, 3600 if status == 429 else 21600)))
             if status == 401:
                 raise Failure(3, "auth_required", "The site requires authentication")
             if 500 <= status < 600:

@@ -4,7 +4,7 @@ Read public Imobiliare.ro listings and compare local asking-price observations.
 
 **Unofficial, not affiliated with Imobiliare.ro.** This tool uses public GETs. Local commands work without an account.
 
-The tool never starts a browser: it uses the cookies your own Chrome already holds for the site, read from the profile's files on disk (through `cli-session`), and sends plain GETs. Set `IMOBILIARE_CHROME_PROFILE` (see Configuration) and open imobiliare.ro once in that Chrome. The search page shape was captured from a real page; the listing page (`detail`) was not captured yet. Offline checks use synthetic examples.
+The tool never starts a browser: it uses the cookies your own Chrome already holds for the site, read from the profile's files on disk (through `cli-session`), and sends plain GETs. Set `IMOBILIARE_CHROME_PROFILE` (see Configuration) and open imobiliare.ro once in that Chrome. The search and listing page shapes were captured from real pages. Offline checks use synthetic examples.
 
 ## Install
 

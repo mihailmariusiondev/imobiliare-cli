@@ -46,6 +46,9 @@ ROW_FIELDS = ("id", "source_url", "retrieved_utc", *ALIASES, "price_per_m2_sourc
 NUMERIC = {"price", "previous_price", "price_per_m2", "usable_m2", "built_m2", "land_m2",
            "rooms", "floor", "total_floors", "year_built", "latitude", "longitude", "views"}
 LIST_KEYS = ("listings", "ads", "adverts", "offers", "properties", "results", "searchResults")
+# Not on a result card, or only on some ads (a price change, a rent): empty there is no sign of a changed page.
+NOT_ON_CARDS = {"listing_code", "price_period", "previous_price", "price_history", "built_m2", "latitude", "longitude",
+                "date_created", "date_published", "date_refreshed", "date_modified", "views"}
 SENSITIVE = re.compile(
     r"token|secret|password|csrf|cookie|session|authorization|e-?mail|phone|contact|account|^user$|^agent$|"
     r"^owner$|^agency$|credential|api.?key|^auth$|^viewer$|^errors$|tracking|analytics|captcha|bearer", re.I
@@ -329,16 +332,15 @@ def card(node):
                "usable_m2": lead(facts.get("usable_surface")), "land_m2": lead(facts.get("land_area")), "floor": facts.get("floor_number"),
                "total_floors": floors and int(floors[1]), "year_built": year and int(year[0]),
                "county": county and re.sub(r"^Judetul\s+", "", county), "city": place[1] if len(place) > 1 else known(track.get("propertyCity")),
-               "neighbourhood": place[0] if len(place) > 1 else known(track.get("propertyArea")), "seller_type": known(track.get("sellerType"))}
+               "neighbourhood": place[0] if len(place) > 1 else known(track.get("propertyArea")), "seller_type": known(track.get("sellerType")),
+               "previous_price": lead(dig(node, "priceChange.oldPrice")), "description": node.get("descriptionPreview") or None,
+               "price_period": string(node.get("priceMonthly")) and node["priceMonthly"].strip(" /")}
     # createdAt is a relative label ("Azi", "Ieri"), not a date
     return {**{k: v for k, v in node.items() if k != "createdAt"}, **{k: v for k, v in derived.items() if v is not None}}
 
 
-def results_list(props):
-    for section in props.get("sections") or []:
-        if isinstance(section, dict) and section.get("type") == "results-list":
-            return dig(section, "data.listings")
-    return None
+def section(props, kind):
+    return next((part.get("data") for part in props.get("sections") or [] if isinstance(part, dict) and part.get("type") == kind), None)
 
 
 def search_page(entry, *, warnings=None):
@@ -346,7 +348,7 @@ def search_page(entry, *, warnings=None):
     props = page.props if isinstance(page.props, dict) else {}
     containers = [props]
     payload_rows = None
-    listings = results_list(props)
+    listings = dig(section(props, "results-list"), "listings")
     if isinstance(listings, list):
         payload_rows = [card(node) for node in listings]
         containers.insert(0, props.get("searchMeta"))
@@ -382,7 +384,7 @@ def search_page(entry, *, warnings=None):
             raise ResponseDrift(f"search.results[{index}].url", "is missing or invalid")
         item = node.get("item")
         row = listing_row(item if isinstance(item, dict) else node, url, page.utc)
-        warn_optional({field: row[field] for field in ALIASES}, "search.results[]", warnings)
+        warn_optional({field: row[field] for field in ALIASES if field not in NOT_ON_CARDS}, "search.results[]", warnings)
         rows.append(row)
     return rows, pagination(containers, page, warnings), page.version
 
@@ -391,22 +393,22 @@ def detail_page(entry, *, warnings=None):
     page = Page(entry)
     expected = listing_id(page.url)
     props = page.props if isinstance(page.props, dict) else {}
-    detail_nodes = [dig(props, key) for key in ("listing", "ad", "advert", "property", "offer",
-                                              "data.listing", "data.ad", "data.property")]
+    price = dig(section(props, "title"), "price")
+    items = dig(props, "viewItem.ecommerce.items")
+    # The page shows the ad's price, place and facts in sections shaped like a search card; its JSON-LD has the text and the dates.
+    shown = {**(price if isinstance(price, dict) else {}), "location": dig(section(props, "title"), "address"),
+             "highlights": dig(section(props, "summary"), "items"), "images": dig(section(props, "gallery"), "photos"),
+             "tracking": {"currency": dig(props, "viewItem.ecommerce.currency"), "ga4Item": items[0] if isinstance(items, list) and items else None}}
     row = None
-    for index, node in enumerate((*detail_nodes, *objects(page.jsonld))):
-        if not isinstance(node, dict):
-            continue
+    for node in objects(page.jsonld):
         url = entity_url(node)
         node_id = first(node, ("id", "listing_id", "listingId", "propertyID", "identifier"))
         if (url and listing_id(url) == expected) or (not url and str(node_id) == expected):
             parsed = listing_row(node, page.url, page.utc)
-            if parsed["title"] or parsed["description"] or parsed["price"] is not None:
-                row = parsed
-                break
             # A bare JSON-LD reference can point to the page without describing a listing.
-            if row is None and index < len(detail_nodes):
-                row = parsed
+            if parsed["title"] or parsed["description"] or parsed["price"] is not None:
+                row = listing_row(card({**node, **{key: value for key, value in shown.items() if value is not None}}), page.url, page.utc)
+                break
     if row is None:
         raise ResponseDrift("detail.listing", "is missing or does not identify the requested listing")
     warn_optional({field: row[field] for field in ALIASES}, "detail.listing", warnings)
@@ -470,6 +472,7 @@ def search(client, options, filters, *, snapshot=False):
     limit = None if snapshot else options.limit
 
     def outcome(cursor, complete, limited=False, budget=False):
+        cursor = cursor and str(cursor).removesuffix(":0")  # the start of a page is that page: --cursor takes no «:0»
         return {"items": items[:limit], "site_total": total_seen, "unique_listings": len(seen),
                 "unverified": unverified, "pages": parsed, "next_cursor": cursor, "complete": complete and not shifted, "limited": limited,
                 "budget_reached": budget, "web_versions": sorted(observed_versions), "source_url": base, "warnings": sorted(warnings)}
@@ -503,22 +506,23 @@ def search(client, options, filters, *, snapshot=False):
                 warnings.add("search.pagination.total: changed while the list was read, an ad may be missing")
                 shifted = True  # the counts can match again with an ad never read
             total_seen = total
-        new = []
-        for row in rows:
+        new = []  # with their place on the page: a resumed run cannot know which ads an earlier page repeated
+        for position, row in enumerate(rows):
             if row["id"] not in seen:
                 seen.add(row["id"])
-                new.append(row)
+                new.append((position, row))
         if page_number > first_page and not new:
             if not snapshot:
                 warnings.add(f"search.pagination: page {page_number} brought nothing new, the list changed while it was read")
                 return outcome(str(page_number), False)
             raise Failure(4, "pagination_unverified", "Search returned an empty or repeated continuation page")
-        if offset and offset >= len(new):
+        if offset and offset >= len(rows):
             raise Failure(4, "pagination_unverified", "Cursor offset exceeds the current page")
-        for index, row in enumerate(new[offset:], offset):
+        new = [(position, row) for position, row in new if position >= offset]
+        for index, (position, row) in enumerate(new):
             if fetch_details:
                 if client.requests >= client.budget:
-                    return out_of_budget(f"{page_number}:{index}")
+                    return out_of_budget(f"{page_number}:{position}")
                 detailed = client.get(row["source_url"], fresh=snapshot or options.fresh)
                 gone = detailed["status"] in (404, 410)
                 if gone and snapshot:
@@ -541,7 +545,7 @@ def search(client, options, filters, *, snapshot=False):
             if match:
                 items.append(row)
                 if limit is not None and len(items) >= limit and index + 1 < len(new):
-                    return outcome(f"{page_number}:{index + 1}", False, limited=True)
+                    return outcome(f"{page_number}:{new[index + 1][0]}", False, limited=True)
         offset = 0
         has_more = bool(link) or has_next is True or (last is not None and page_number < last)
         known_end = has_next is False or (last is not None and page_number >= last)

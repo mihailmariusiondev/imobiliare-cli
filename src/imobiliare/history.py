@@ -69,8 +69,8 @@ def compare(path, scope):
         elif after is None:
             kind = "removed"
         elif all(row["price"] is not None and row["currency"] for row in (before, after)) and (
-            (before["price"], before["currency"].upper(), before.get("price_period")) !=
-            (after["price"], after["currency"].upper(), after.get("price_period"))
+            (before["price"], before["currency"].upper()) != (after["price"], after["currency"].upper())
+            or len({before.get("price_period"), after.get("price_period")} - {None}) > 1  # None: older snapshots did not record it
         ):
             kind = "repriced"
         else:

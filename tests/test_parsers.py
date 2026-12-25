@@ -115,6 +115,10 @@ def entry(url, body):
     return {"source_url": url, "retrieved_utc": UTC, "status": 200, "body": body}
 
 
+def listing_page(node):
+    return entry(URL, f'<script type="application/ld+json">{json.dumps(node)}</script>')
+
+
 @pytest.mark.parametrize(("make_body", "metadata", "version"), [
     (lambda node: json.dumps({"version": "inertia", "buildId": "fallback", "props": {"search": {
         "ads": {"data": None, "items": [node], "total": 1, "meta": {"currentPage": 2, "pageCount": 3}},
@@ -146,18 +150,14 @@ def test_search_transports(make_body, metadata, version):
     assert "search.results[].rooms" in warnings
 
 
-@pytest.mark.parametrize("key", ["listing", "ad", "advert", "property", "offer", "data.listing", "data.ad", "data.property"])
-def test_detail_container_aliases(key):
-    listing = {"id": 42, "photos": ["invalid", {"url": "https://example.invalid/1"},
+def test_detail_field_values():
+    listing = {"id": 42, "title": "title", "photos": ["invalid", {"url": "https://example.invalid/1"},
                                     {"src": "http://example.invalid/2"}, {"contentUrl": "https://example.invalid/3"},
                                     {"original": "https://example.invalid/4"}, "https://example.invalid/1"],
                "floor": " -1 / 4 ", "price_per_sqm": 5.5, "is_private_seller": True,
                "priceHistory": [{"amount": 1200, "metadata": {"token": "redacted", "source": "web"}}]}
-    props = listing
-    for part in reversed(key.split(".")):
-        props = {part: props}
-    row, web = detail_page(entry(URL, json.dumps({"props": props, "version": "v2"})))
-    assert row["id"] == "42" and row["source_url"] == URL and row["retrieved_utc"] == UTC and web == "v2"
+    row, _ = detail_page(listing_page(listing))
+    assert row["id"] == "42" and row["source_url"] == URL and row["retrieved_utc"] == UTC
     assert (row["floor"], row["seller_type"], row["price_per_m2"], row["price_per_m2_source"]) == (
         -1, "private", 5.5, "published")
     assert row["price_history"] == [{"amount": 1200, "metadata": {"source": "web"}}]
@@ -184,13 +184,6 @@ def test_invalid_optional_pagination_is_ignored_and_warns():
     assert warnings == {f"search.pagination.{key}" for key in ("next", "total", "last", "current", "has_next")}
 
 
-def test_sparse_detail_keeps_richer_jsonld():
-    body = ('<script id="__NEXT_DATA__">{"props":{"listing":{"id":42}}}</script>'
-            '<script type="application/ld+json">{"identifier":"42","description":"More detail"}</script>')
-    row, _ = detail_page(entry(URL, body))
-    assert row["description"] == "More detail"
-
-
 @pytest.mark.parametrize("key", ["listings", "ads", "adverts", "offers", "properties", "results", "searchResults"])
 @pytest.mark.parametrize("container", ["direct", "nested"])
 def test_search_collection_aliases(key, container):
@@ -212,7 +205,7 @@ def test_listing_url_aliases(key):
 
 @pytest.mark.parametrize("key", ["id", "listing_id", "listingId", "propertyID", "identifier"])
 def test_detail_identity_aliases(key):
-    row, _ = detail_page(entry(URL, json.dumps({"listing": {key: "42", "amount": 0}})))
+    row, _ = detail_page(listing_page({key: "42", "amount": 0}))
     assert row["id"] == "42" and row["price"] == 0
 
 
@@ -242,7 +235,7 @@ def test_pagination_links(pointer, expected):
 def test_invalid_or_nonlisting_payloads_report_drift():
     for html in ('{', '<div data-page="invalid"></div>', '<script id="__NEXT_DATA__">[]</script>',
                  '<script type="application/ld+json">{"@type":"BreadcrumbList","itemListElement":[]}</script>',
-                 '{"props":[]}', '{"listings":[7]}', '{"listings":[{"url":"https://example.invalid/oferta/a-42"}]}'):
+                 '{"listings":[7]}','{"listings":[{"url":"https://example.invalid/oferta/a-42"}]}'):
         with pytest.raises(Failure, match="Required field search.results") as failure:
             search_page(entry(SEARCH, html))
         assert (failure.value.status, failure.value.code) == (4, "drift")
@@ -311,8 +304,7 @@ def test_help_describes_flags_on_each_command():
     *[(label, "agency") for label in ("AGENCY", "AGENTIE", "AGENȚIE", "AGENT", "BUSINESS", "B2C")],
 ])
 def test_seller_labels_are_normalized(label, normalized):
-    listing = {"id": 42, "seller_type": label}
-    row, _ = detail_page(entry(URL, json.dumps({"listing": listing})))
+    row, _ = detail_page(listing_page({"id": 42, "title": "title", "seller_type": label}))
     assert row["seller_type"] == normalized
 
 
@@ -320,7 +312,7 @@ def test_localized_prices_and_malformed_optional_history():
     listing = {"id": 42, "title": "", "name": "Ground-floor studio", "price": "€ 20.001",
                "previous_price": "21.000", "usableArea": 0.7, "address": "XXXX", "priceHistory": {"not": "a list"}}
     warnings = set()
-    row, _ = detail_page(entry(URL, json.dumps({"listing": listing})), warnings=warnings)
+    row, _ = detail_page(listing_page(listing), warnings=warnings)
     assert row["title"] == "Ground-floor studio"
     assert (row["price"], row["previous_price"], row["price_per_m2"]) == (20001, 21000, 28572.86)
     assert row["price_history"] is None and "detail.listing.price_history" in warnings
@@ -332,13 +324,6 @@ def test_bare_jsonld_reference_is_not_a_listing():
     with pytest.raises(Failure) as failure:
         detail_page(entry(URL, body))
     assert str(failure.value) == "Required field detail.listing is missing or does not identify the requested listing"
-
-
-def test_first_sparse_detail_object_keeps_precedence():
-    body = json.dumps({"listing": {"id": 42, "images": "https://example.invalid/first"},
-                       "property": {"id": 42, "images": "https://example.invalid/second"}})
-    row, _ = detail_page(entry(URL, body))
-    assert row["photos"] == ["https://example.invalid/first"]
 
 
 @pytest.mark.parametrize(("body", "diagnostic"), [
@@ -380,6 +365,6 @@ def test_html_payload_uses_first_source_and_only_navigation_links():
 def test_malformed_long_floor_is_an_optional_warning():
     listing = {"id": 42, "amount": 100, "floor": "Etaj " + "9" * 5000}
     warnings = set()
-    row, _ = detail_page(entry(URL, json.dumps({"listing": listing})), warnings=warnings)
+    row, _ = detail_page(listing_page(listing), warnings=warnings)
     assert row["floor"] is None
     assert "detail.listing.floor" in warnings

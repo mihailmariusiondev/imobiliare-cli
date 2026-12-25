@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Exit 3 says to open the site in your Chrome; it said the tool only makes anonymous reads.
+- A reader that closes the pipe early (`| head`) no longer gets a traceback.
+- `--fields` with `--format csv` prints only the asked columns.
+- A search resumed with `next_cursor` starts at the first ad not printed; it repeated ads when an earlier page had shown some of the same page's ads.
+- `search` fills `previous_price`, `price_period` (the site's word, such as `lună`) and `description` (the card's preview) when the card shows them. It no longer warns about fields a card never carries.
+- `detail` and `search --details` read the real listing page: price, currency, surface, rooms, floor, year, place, seller type and photos were empty, with exit 0.
+- A block that says `Retry-After: 0` (or a date already past) still starts a cool-down of one minute at least (it was one second).
 - A 403 or 429 whose page was cut half-way starts the cool-down like a whole one: it was a retryable network error, and the next request went out at once.
 - Land cards carry `land_m2` (the site's `land_area`), so `--min-surface` and `--max-surface` no longer empty a land search. A house's plot no longer passes for its surface, nor gives its price per m².
 - A price bound compares only ads in EUR unless `--currency` says otherwise (95,000 RON passed for 95,000 EUR). `unverified` counts ads left out because they do not state a filtered field.
