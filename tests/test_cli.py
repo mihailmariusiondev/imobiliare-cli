@@ -722,6 +722,20 @@ def test_dry_run_sends_nothing_and_counts(sample, capsys, monkeypatch):
     assert invoke(["history", "snapshot", "--dry-run", "--json"], capsys)["data"]["estimated_requests"] == 5
 
 
+def test_dry_run_counts_robots_again_when_its_copy_is_too_old(sample, capsys, monkeypatch):
+    clock = [1_000_000.0]
+    monkeypatch.setattr("imobiliare.client.time.time", lambda: clock[0])
+    sent = fake_site(monkeypatch, sample, pages=1, per_page=1, total=1)
+    invoke(["search", "--json"], capsys)
+    for hours, flags, reads in ((1, [], 0), (25, [], 1), (1, ["--max-age", "0"], 1)):
+        clock[0] += hours * 3600
+        sent.clear()
+        estimate = invoke(["search", *flags, "--dry-run", "--json"], capsys)["data"]
+        assert sent == [] and estimate["robots_requests"] == reads
+        invoke(["search", *flags, "--json"], capsys)
+        assert len(sent) == estimate["estimated_requests"] == 1 + reads
+
+
 def entry(name, value):
     return {"name": name, "value": value, "domain": ".www.imobiliare.ro", "path": "/", "secure": True, "expires": 4102444800}
 

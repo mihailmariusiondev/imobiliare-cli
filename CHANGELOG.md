@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `--dry-run` counts the robots.txt request when its saved copy is too old or `--max-age 0` is given (it said one request and sent two).
 - Exit 3 says to open the site in your Chrome; it said the tool only makes anonymous reads.
 - A reader that closes the pipe early (`| head`) no longer gets a traceback.
 - `--fields` with `--format csv` prints only the asked columns.

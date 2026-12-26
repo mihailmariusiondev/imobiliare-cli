@@ -155,6 +155,12 @@ class Client:
     def cache_path(self, url):
         return self.cache / (sha256(url.encode()).hexdigest() + ".json")
 
+    def cached(self, url):
+        """The saved answer, while it is young enough to spare the request."""
+        entry = read_json(self.cache_path(url))
+        age = 86400 if url == ROBOTS and self.age else self.age  # rules change rarely: a read per run only made it slower
+        return entry if age and entry and time.time() - entry["retrieved_at"] <= age else None
+
     def diagnostics(self):
         cooldown = read_json(self.state / "cooldown.json")
         cached = read_json(self.cache_path(ROBOTS))
@@ -200,10 +206,7 @@ class Client:
             backoff = read_json(self.state / "backoff.json")
             if backoff and backoff["until"] > time.time():
                 raise Failure(4, "upstream", f"Imobiliare.ro server-error backoff until {backoff['until_utc']}", True)
-            path = self.cache_path(url)
-            cached = read_json(path)
-            age = 86400 if url == ROBOTS and self.age else self.age  # rules change rarely: a read per run only made it slower
-            if not fresh and age and cached and time.time() - cached["retrieved_at"] <= age:
+            if not fresh and (cached := self.cached(url)):
                 return cached
 
             try:
@@ -233,7 +236,7 @@ class Client:
             retrieved = time.time()
             entry = {"source_url": url, "retrieved_at": retrieved, "retrieved_utc": stamp(retrieved),
                      "status": status, "body": decoded}
-            write_json(path, entry)
+            write_json(self.cache_path(url), entry)
             return entry
 
     def fetch(self, url):

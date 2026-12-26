@@ -258,7 +258,7 @@ def estimate(client, options, snapshot):
         last = None
     start = 1 if snapshot else options.cursor[0]
     pages = max(1, last - start + 1) if last and (snapshot or options.all_pages) else 1
-    robots = 0 if read_json(client.cache_path(ROBOTS)) else 1
+    robots = 0 if client.cached(ROBOTS) else 1
     details = pages * PAGE_SIZE if options.details else 0
     return {"items": [], "dry_run": True, "estimated_requests": min(robots + pages + details, client.budget), "robots_requests": robots,
             "search_pages": pages, "pages_known": bool(last), "detail_requests": details, "budget": client.budget, "requests": 0}
