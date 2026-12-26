@@ -15,7 +15,7 @@ import pytest
 from pytest_socket import SocketBlockedError
 
 from imobiliare import cli
-from imobiliare.client import Client, Failure, ORIGIN, ROBOTS, public_url
+from imobiliare.client import Client, Failure, ORIGIN, ROBOTS, challenge, cookies_path, public_url
 from imobiliare.drift import resource
 from imobiliare.history import compare, observations, save_snapshot, scope_key
 from imobiliare.site import detail_page, matches, search_page
@@ -577,12 +577,8 @@ def test_corrupt_state_file_never_ends_ok(name, garbage, tmp_path, capsys, monke
     state.mkdir(parents=True)
     (state / name).write_text(garbage)
     requests = fake_http(monkeypatch, [(200, {}, b"User-agent: *\n")] * 2)
-    code = cli.main(["doctor", "--live", "--json"])
-    result = json.loads(capsys.readouterr().out)
-    if result["ok"]:  # only a state file the code can safely ignore may still read
-        assert code == 0 and len(requests) == 1
-    else:
-        assert code != 0 and result["error"]["code"]
+    result = invoke(["doctor", "--live", "--json"], capsys)
+    assert (result["exit_code"], result["outcome"], requests) == (1, "local_failure", [])
 
 
 @pytest.mark.parametrize("body", [b"", b"<html></html>", b"\x00\xff garbage", b'{"error":"login"}'])
@@ -611,7 +607,6 @@ def test_server_error_backs_off_without_sleeping_for_retry_after(status, capsys,
 
 
 def test_cloudflare_js_script_on_a_normal_page_is_not_a_challenge():
-    from imobiliare.client import challenge
     assert not challenge({}, b"<html><script src='/cdn-cgi/challenge-platform/scripts/jsd/main.js'></script></html>")
 
 
@@ -634,7 +629,7 @@ def test_fields_projection_and_truncated(sample, capsys, monkeypatch):
     fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), response(sample["search"]["entry"])])
     flags = ["--json", "search", "--county", "Bihor", "--city", "Oradea", "--limit", "1", "--fields", "id,price"]
     data = invoke(flags, capsys)["data"]
-    assert [set(row) for row in data["items"]] == [{"id", "price"}] and data["truncated"] in (True, False)
+    assert [set(row) for row in data["items"]] == [{"id", "price"}] and data["truncated"] is False
     assert cli.main([*flags[1:], "--format", "csv"]) == 0
     assert capsys.readouterr().out.splitlines() == ["id,price", "100000001,80000"]
     bad = invoke([*flags[:-1], "idd"], capsys)["error"]
@@ -756,15 +751,10 @@ def test_first_run_takes_the_chrome_cookies_and_keeps_rotated_ones(sample, capsy
     cookies, headers, impersonate = seen[0]
     assert cookies == {"datadome": "dd1", "cf_clearance": "cf1"} and impersonate.startswith("chrome")
     assert re.search(r"Chrome/\d+\.0\.0\.0", headers["User-Agent"]) and "Sec-CH-UA" in headers
-    saved = {e["name"]: e["value"] for e in cli_session.read_jar(client_cookies())}
+    saved = {e["name"]: e["value"] for e in cli_session.read_jar(cookies_path())}
     assert saved == {"datadome": "dd2", "cf_clearance": "cf1"}
-    assert oct(client_cookies().stat().st_mode & 0o777) == "0o600"
+    assert oct(cookies_path().stat().st_mode & 0o777) == "0o600"
     assert invoke(["doctor", "--json"], capsys)["data"]["auth_source"] == "chrome-cookies"
-
-
-def client_cookies():
-    from imobiliare.client import cookies_path
-    return cookies_path()
 
 
 def test_challenge_repeats_once_only_with_a_newer_chrome_clearance(capsys, monkeypatch):

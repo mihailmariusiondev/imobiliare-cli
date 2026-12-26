@@ -217,10 +217,7 @@ def listing_row(node, url, utc):
             validate = string
         row[key] = first(node, aliases, validate)
     row["price_per_m2_source"] = "published" if row["price_per_m2"] is not None else None
-    area = priced_area(row)
-    if row["price_per_m2"] is None and row["price"] is not None and area and area > 0:
-        row["price_per_m2"] = round(row["price"] / area, 2)
-        row["price_per_m2_source"] = "computed"
+    fill_price_per_m2(row)
     seller = (row["seller_type"] or "").casefold()
     if seller in {"individual", "private", "c2c", "owner", "particular", "proprietar"} or node.get("is_private_seller") is True:
         row["seller_type"] = "private"
@@ -232,9 +229,12 @@ def listing_row(node, url, utc):
     return row
 
 
-def priced_area(row):
-    """The area a price per m² refers to. An ad with rooms is a building: its land says nothing about it."""
-    return row["usable_m2"] or (None if row["rooms"] else row["land_m2"])
+def fill_price_per_m2(row):
+    """Compute it when the site does not publish it. An ad with rooms is a building: its land says nothing about it."""
+    area = row["usable_m2"] or (None if row["rooms"] else row["land_m2"])
+    if row["price_per_m2_source"] != "published" and row["price"] is not None and area and area > 0:
+        row["price_per_m2"] = round(row["price"] / area, 2)
+        row["price_per_m2_source"] = "computed"
 
 
 def objects(values):
@@ -455,11 +455,7 @@ def search(client, options, filters, *, snapshot=False):
                     detail, _ = detail_page(detailed, warnings=warnings)
                     row = {key: detail[key] if detail[key] is not None else summary[key] for key in ROW_FIELDS}
                     row["public_fields"] = {**summary["public_fields"], **detail["public_fields"]}
-                if row["price_per_m2_source"] == "computed" or row["price_per_m2"] is None:
-                    area = priced_area(row)
-                    if row["price"] is not None and area and area > 0:
-                        row["price_per_m2"] = round(row["price"] / area, 2)
-                        row["price_per_m2_source"] = "computed"
+                fill_price_per_m2(row)
             match = matches(row, filters, options.category == "land")
             unverified += match is None
             if match:

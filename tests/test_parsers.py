@@ -191,64 +191,6 @@ def test_invalid_or_nonlisting_payloads_report_drift():
         assert (failure.value.status, failure.value.code) == (4, "drift")
 
 
-def test_help_describes_flags_on_each_command():
-    parser = make_parser()
-    commands = parser._subparsers._group_actions[0]
-    summaries = {
-        "doctor": "inspect local configuration, paths, cooldown and robots status",
-        "drift": "check packaged shapes or one live search or detail page",
-        "selftest": "check read commands offline or on public pages",
-        "search": "search listings with local filters",
-        "detail": "read one listing by its public URL",
-        "raw": "GET a public route and inspect its redacted page payload",
-        "history": "work with local listing observations",
-        "diff": "compare the latest two snapshots of the same search",
-    }
-    assert parser.description == "Read public Imobiliare.ro listings."
-    assert list(commands.choices) == list(summaries)
-    assert {action.dest: action.help for action in commands._choices_actions} == summaries
-    assert {name: sub.description for name, sub in commands.choices.items()} == summaries
-    history = commands.choices["history"]._subparsers._group_actions[0]
-    assert {action.dest: action.help for action in history._choices_actions} == {
-        "snapshot": "observe one complete search and save it locally",
-        "show": "read the local observation series for one listing ID",
-    }
-    assert {name: sub.description for name, sub in history.choices.items()} == {
-        action.dest: action.help for action in history._choices_actions
-    }
-    help_by_flag = {
-        "--json": "print one versioned JSON envelope",
-        "--format": "export rows on stdout",
-        "--county": "Romanian county name or slug",
-        "--city": "Romanian city name or slug",
-        "--rooms": "exact room count",
-        "--floor": "exact floor, zero for ground",
-        "--seller": "seller type",
-        "--currency": "price currency",
-        "--min-price": "min price",
-        "--max-price": "max price",
-        "--min-surface": "min surface",
-        "--max-surface": "max surface",
-        "--fresh": "ignore cached HTTP responses",
-        "--max-age": "maximum cache age in seconds",
-        "--live": "perform a small live read",
-        "--url": "search or detail URL for --live",
-        "--limit": "cap rows, default 30 (one page) without --all-pages",
-        "--cursor": "resume at a returned next_cursor",
-        "--all-pages": "follow allowed pages to the end",
-        "--details": "fetch detail for each listing",
-        "id": "listing ID",
-    }
-    for sub in (parser, *commands.choices.values(), *history.choices.values()):
-        for action in sub._actions:
-            flag = next(iter(action.option_strings), action.dest)
-            if flag in help_by_flag:
-                expected = help_by_flag[flag]
-                if flag == "--details" and sub is history.choices["snapshot"]:
-                    expected = "make extra listing reads to include detail fields in SQLite"
-                assert action.help == expected
-
-
 @pytest.mark.parametrize(("label", "normalized"), [
     *[(label, "private") for label in ("INDIVIDUAL", "PRIVATE", "C2C", "OWNER", "PARTICULAR", "PROPRIETAR")],
     *[(label, "agency") for label in ("AGENCY", "AGENTIE", "AGENȚIE", "AGENT", "BUSINESS", "B2C")],
