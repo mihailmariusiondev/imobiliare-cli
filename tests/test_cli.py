@@ -798,8 +798,9 @@ def test_real_shaped_cards(sample):
     assert parse(price="1.250.000 lei")["price"] == 1250000 and parse(price="1.250.000 lei", tracking={})["currency"] == "RON"
 
 
-def test_a_reader_that_closes_the_pipe_leaves_no_traceback():
-    run = subprocess.Popen([sys.executable, "-c", "import sys; from imobiliare.cli import main; sys.stdin.read(); sys.exit(main(['drift']))"],
+@pytest.mark.parametrize("argv", [["drift"], ["--help"]])
+def test_a_reader_that_closes_the_pipe_leaves_no_traceback(argv):
+    run = subprocess.Popen([sys.executable, "-c", f"import sys; from imobiliare.cli import main; sys.stdin.read(); sys.exit(main({argv}))"],
                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     run.stdout.close()
     run.stdin.close()

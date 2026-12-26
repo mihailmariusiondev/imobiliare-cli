@@ -5,7 +5,7 @@
 - `--dry-run` counts the robots.txt request when its saved copy is too old or `--max-age 0` is given (it said one request and sent two).
 - `search` reads only the page shape the site sends (`sections[results-list]`, `searchMeta`). Guessed shapes never seen on a real page are gone, so a changed page is `drift` at once.
 - Exit 3 says to open the site in your Chrome; it said the tool only makes anonymous reads.
-- A reader that closes the pipe early (`| head`) no longer gets a traceback.
+- A reader that closes the pipe early (`| head`) no longer gets a traceback, nor exit 120 after `--help`.
 - `--fields` with `--format csv` prints only the asked columns.
 - A search resumed with `next_cursor` starts at the first ad not printed; it repeated ads when an earlier page had shown some of the same page's ads.
 - `search` fills `previous_price`, `price_period` (the site's word, such as `lună`) and `description` (the card's preview) when the card shows them. It no longer warns about fields a card never carries.

@@ -335,9 +335,10 @@ def export_rows(rows, output_format, options):
 
 def main(argv=None):
     try:
-        status = execute(sys.argv[1:] if argv is None else argv)
-        sys.stdout.flush()
-        return status
+        try:
+            return execute(sys.argv[1:] if argv is None else argv)
+        finally:
+            sys.stdout.flush()  # here, not at shutdown, also after --help
     except BrokenPipeError:
         sys.stdout = open("/dev/null", "w", encoding="utf-8")  # no second flush of the closed pipe at shutdown
         return 1
