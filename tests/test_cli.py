@@ -20,6 +20,8 @@ from imobiliare.drift import resource
 from imobiliare.history import compare, observations, save_snapshot, scope_key
 from imobiliare.site import detail_page, matches, search_page
 
+from test_parsers import cards
+
 
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
@@ -147,7 +149,7 @@ def test_parsers(sample):
     rows, metadata, version = search_page(sample["search"]["entry"])
     row, detail_version = detail_page(sample["detail"]["entry"])
     assert version == detail_version == "synthetic-v1"
-    assert rows[0]["id"] == row["id"] and metadata[:4] == (None, 1, 1, 1)
+    assert rows[0]["id"] == row["id"] and metadata == (1, 1, 1)
     same = ("title", "price", "currency", "usable_m2", "rooms", "floor", "total_floors", "year_built", "county", "city", "neighbourhood",
             "seller_type", "photos")
     assert {key: row[key] for key in same} == {key: rows[0][key] for key in same}  # the page says what its card says
@@ -166,9 +168,8 @@ def response(entry):
 
 
 def page_with(entry, nodes, page, last, total):
-    doc = {"version": "synthetic", "props": {"listings": {"data": nodes, "current_page": page,
-           "last_page": last, "total": total}}}
-    return {**entry, "body": f'<div data-page="{html.escape(json.dumps(doc), quote=True)}"></div>'}
+    doc = cards(*nodes, currentPage=page, lastPage=last, totalCount=total)
+    return {**entry, "body": f'<div data-page="{html.escape(doc, quote=True)}"></div>'}
 
 
 def test_search_and_csv(sample, capsys, monkeypatch):
@@ -401,8 +402,8 @@ def test_expired_cooldown_allows_retry(capsys, monkeypatch):
 
 
 @pytest.mark.parametrize(("body", "field"), [
-    (b'{"props":{"listings":{"data":null}}}', "search.results"),
-    (b'{"props":{"listings":{"data":[{"url":42}]}}}', "search.results[0].url"),
+    (b'{"props":{"sections":[{"type":"results-list","data":{"listings":null}}]}}', "search.results"),
+    (cards({"url": 42}).encode(), "search.results[0].url"),
 ])
 def test_search_reports_changed_field(body, field, capsys, monkeypatch):
     fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"), (200, {}, body)])
@@ -476,13 +477,13 @@ def test_required_structure_in_synthetic_responses(command, field, change, capsy
             del listing["url"]
         else:
             listing["url"] = {"url": url}
-    doc = {"listings": [listing]} if command == "search" else {"listing": listing}
-    key = next(iter(doc))
+    doc = json.loads(cards(listing)) if command == "search" else {"listing": listing}
+    holder, key = (doc["props"]["sections"][1]["data"], "listings") if command == "search" else (doc, "listing")
     if field in ("search.results", "detail.listing"):
         if change == "remove":
-            del doc[key]
+            del holder[key]
         elif change == "type":
-            doc[key] = "unexpected"
+            holder[key] = "unexpected"
     result = invoke(["--json", command, *([url] if command == "detail" else [])], capsys)
     assert (result["exit_code"], result["outcome"]) == (4, "drift")
     assert result["data"] == {"requests": 1, "command": command, "field": field}
@@ -494,7 +495,7 @@ def test_optional_fields_preserve_search_detail_and_snapshot(value, sample, caps
     listing = {"url": entry["source_url"], "title": value, "currency": value, "price": value,
                "photos": value, "description": "text", "extra": {"attribute": 1}}
     robots = (200, {}, b"User-agent: *\n")
-    search = (200, {}, json.dumps({"listings": [listing], "total": 1}).encode())
+    search = (200, {}, cards(listing, totalCount=1, currentPage=1, lastPage=1).encode())
     detail = (200, {}, listing_body(listing).encode())
     fake_http(monkeypatch, [robots, search, detail, search])
     for args, prefix in [
@@ -550,7 +551,7 @@ def test_offline_drift_envelope_describes_both_fixture_paths(sample, capsys):
 
 def test_live_drift_accepts_empty_search_and_rejects_robots(capsys, monkeypatch):
     requests = fake_http(monkeypatch, [(200, {}, b"User-agent: *\n"),
-                                       (200, {}, b'{"listings":[],"total":0,"next_page_url":null}')])
+                                       (200, {}, cards(totalCount=0).encode())])
     robots = invoke(["--json", "drift", "--live", "--url", "/robots.txt"], capsys)
     assert (robots["exit_code"], robots["outcome"], robots["error"]["code"]) == (2, "usage", "usage")
     assert robots["data"]["requests"] == 0
@@ -560,11 +561,11 @@ def test_live_drift_accepts_empty_search_and_rejects_robots(capsys, monkeypatch)
     assert result["exit_code"] == 0 and data["mode"] == "live"
     assert data["checked"] == {"search": {
         "required_fields": ["search.results", "search.results[].url"],
-        "web_version": None,
+        "web_version": "v1",
         "source_url": ORIGIN + "/vanzare-apartamente",
         "retrieved_utc": data["checked"]["search"]["retrieved_utc"],
     }}
-    assert data["warnings"] == ["search.pagination.current", "search.pagination.last", "search.pagination.next"]
+    assert data["warnings"] == ["search.pagination.current", "search.pagination.last"]
     assert len(requests) == 2
 
 

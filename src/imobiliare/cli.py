@@ -253,7 +253,7 @@ def estimate(client, options, snapshot):
     """The site requests a search would send (an upper bound, capped by the budget), from the cached first page when there is one."""
     first = read_json(client.cache_path(search_url(options)))
     try:
-        last = search_page(first)[1][2] if first else None
+        last = search_page(first)[1][1] if first else None
     except Failure:
         last = None
     start = 1 if snapshot else options.cursor[0]

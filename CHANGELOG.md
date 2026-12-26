@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `--dry-run` counts the robots.txt request when its saved copy is too old or `--max-age 0` is given (it said one request and sent two).
+- `search` reads only the page shape the site sends (`sections[results-list]`, `searchMeta`). Guessed shapes never seen on a real page are gone, so a changed page is `drift` at once.
 - Exit 3 says to open the site in your Chrome; it said the tool only makes anonymous reads.
 - A reader that closes the pipe early (`| head`) no longer gets a traceback.
 - `--fields` with `--format csv` prints only the asked columns.

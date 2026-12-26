@@ -6,7 +6,7 @@ import pytest
 
 from imobiliare.cli import make_parser, query_filters
 from imobiliare.client import Failure, ORIGIN
-from imobiliare.site import detail_page, number, search_page
+from imobiliare.site import Page, detail_page, number, search_page
 
 
 @pytest.mark.parametrize(("args", "expected"), [
@@ -115,37 +115,26 @@ def entry(url, body):
     return {"source_url": url, "retrieved_utc": UTC, "status": 200, "body": body}
 
 
+def cards(*nodes, **meta):
+    """The JSON payload of a search page holding these cards."""
+    return json.dumps({"version": "v1", "props": {"searchMeta": meta, "sections": [{"type": "filter-bar"}, {"type": "results-list", "data": {"listings": nodes}}]}})
+
+
 def listing_page(node):
     return entry(URL, f'<script type="application/ld+json">{json.dumps(node)}</script>')
 
 
-@pytest.mark.parametrize(("make_body", "metadata", "version"), [
-    (lambda node: json.dumps({"version": "inertia", "buildId": "fallback", "props": {"search": {
-        "ads": {"data": None, "items": [node], "total": 1, "meta": {"currentPage": 2, "pageCount": 3}},
-        "pagination": {"nextPageUrl": "?page=3", "hasNextPage": True}}}}),
-     ("?page=3", 1, 3, 2, True), "inertia"),
-    (lambda node: '<script id="__NEXT_DATA__">' + json.dumps({"buildId": "next", "props": {"pageProps": {
-        "data": {"properties": [node], "totalResults": "1", "links": {"next": None}}}}}) + "</script>",
-     (None, 1, None, None, False), "next"),
-    (lambda node: '<link href="?page=2" rel="alternate NEXT"><script type="application/ld+json">null</script>'
-     '<script type="application/ld+json">' + json.dumps([{"@graph": [
-         {"@type": "ItemList", "itemListElement": [node], "numberOfItems": 3, "nextUrl": "?page=99"}]}])
-     + "</script>",
-     ("?page=2", 3, None, None, None), None),
-])
-def test_search_transports(make_body, metadata, version):
+def test_search_card_values():
     warnings = set()
-    node = {"item": {"url": URL, "name": "Riverside flat", "floorLevel": "parter", "sellerType": "AGENTIE",
-                     "amount": "10025", "priceCurrency": "EUR", "landArea": 100, "description": "Near A &amp; B"}}
-    rows, paging, web = search_page(entry(SEARCH, make_body(node)), warnings=warnings)
-    assert paging == metadata and web == version
-    assert len(rows) == 1
+    node = {"url": URL, "name": "Riverside flat", "floorLevel": "parter", "sellerType": "AGENTIE", "price": "10025", "landArea": 100,
+            "tracking": {"currency": "EUR"}, "description": "Near A &amp; B"}
+    rows, paging, web = search_page(entry(SEARCH, cards(node, totalCount="3", currentPage=2, lastPage=3)), warnings=warnings)
+    assert (paging, web, len(rows)) == ((3, 3, 2), "v1", 1)
     row = rows[0]
     assert (row["id"], row["source_url"], row["retrieved_utc"]) == ("42", URL, UTC)
     assert (row["title"], row["price"], row["currency"], row["floor"], row["seller_type"]) == (
         "Riverside flat", 10025, "EUR", 0, "agency")
     assert (row["price_per_m2"], row["price_per_m2_source"], row["description"]) == (100.25, "computed", "Near A & B")
-    assert row["public_fields"] == node["item"]
     assert "search.results[].title" not in warnings
     assert "search.results[].rooms" in warnings
 
@@ -177,29 +166,14 @@ def test_detail_jsonld_prefers_the_requested_listing():
 
 
 def test_invalid_optional_pagination_is_ignored_and_warns():
-    body = {"search": {"results": [], "totalCount": {}, "lastPage": "", "currentPage": None,
-                       "nextPageUrl": [], "hasNextPage": "false", "links": {"next": 1}}}
     warnings = set()
-    assert search_page(entry(SEARCH, json.dumps(body)), warnings=warnings) == ([], (None,) * 5, None)
-    assert warnings == {f"search.pagination.{key}" for key in ("next", "total", "last", "current", "has_next")}
+    assert search_page(entry(SEARCH, cards(totalCount={}, lastPage="")), warnings=warnings) == ([], (None,) * 3, "v1")
+    assert warnings == {f"search.pagination.{key}" for key in ("total", "last", "current")}
 
 
-@pytest.mark.parametrize("key", ["listings", "ads", "adverts", "offers", "properties", "results", "searchResults"])
-@pytest.mark.parametrize("container", ["direct", "nested"])
-def test_search_collection_aliases(key, container):
-    nodes = [{"canonicalUrl": URL, "title": "title"}]
-    value = {"data": nodes, "totalCount": 1} if container == "nested" else nodes
-    rows, metadata, _ = search_page(entry(SEARCH, json.dumps({key: value})))
-    assert rows[0]["source_url"] == URL
-    assert metadata == (None, 1 if container == "nested" else None, None, None, None)
-
-
-@pytest.mark.parametrize("key", ["href", "canonicalUrl", "permalink", "link", "item.url", "item.@id"])
+@pytest.mark.parametrize("key", ["href", "canonicalUrl", "permalink", "link"])
 def test_listing_url_aliases(key):
-    listing = URL
-    for part in reversed(key.split(".")):
-        listing = {part: listing}
-    rows, _, _ = search_page(entry(SEARCH, json.dumps({"listings": [listing]})))
+    rows, _, _ = search_page(entry(SEARCH, cards({key: URL})))
     assert rows[0]["id"] == "42" and rows[0]["source_url"] == URL
 
 
@@ -209,33 +183,9 @@ def test_detail_identity_aliases(key):
     assert row["id"] == "42" and row["price"] == 0
 
 
-@pytest.mark.parametrize(("key", "value", "index"), [
-    ("totalCount", 0, 1), ("totalResults", "0", 1), ("numberOfItems", 1, 1),
-    ("lastPage", 4, 2), ("totalPages", 4, 2), ("pageCount", 4, 2), ("currentPage", 1, 3),
-    ("next_page_url", "?page=2", 0), ("nextPageUrl", "?page=2", 0), ("nextUrl", "?page=2", 0), ("hasMorePages", False, 4),
-    ("hasNextPage", True, 4), ("next_page_url", None, 4),
-])
-def test_pagination_aliases(key, value, index):
-    _, paging, _ = search_page(entry(SEARCH, json.dumps({"listings": [], key: value})))
-    assert paging[index] == (False if value is None else int(value) if value == "0" else value)
-
-
-@pytest.mark.parametrize(("pointer", "expected"), [
-    ("?page=2", ("?page=2", None, None, None, True)),
-    ("", (None, None, None, None, False)),
-    (False, (None, None, None, None, False)),
-    (None, (None, None, None, None, False)),
-    ({"url": "?page=2"}, (None, None, None, None, None)),
-])
-def test_pagination_links(pointer, expected):
-    _, paging, _ = search_page(entry(SEARCH, json.dumps({"listings": [], "links": {"next": pointer}})))
-    assert paging == expected
-
-
 def test_invalid_or_nonlisting_payloads_report_drift():
-    for html in ('{', '<div data-page="invalid"></div>', '<script id="__NEXT_DATA__">[]</script>',
-                 '<script type="application/ld+json">{"@type":"BreadcrumbList","itemListElement":[]}</script>',
-                 '{"listings":[7]}','{"listings":[{"url":"https://example.invalid/oferta/a-42"}]}'):
+    for html in ('{', '<div data-page="invalid"></div>', '<script type="application/ld+json">{"@type":"ItemList","itemListElement":[]}</script>',
+                 cards(7), cards({"url": "https://example.invalid/oferta/a-42"})):
         with pytest.raises(Failure, match="Required field search.results") as failure:
             search_page(entry(SEARCH, html))
         assert (failure.value.status, failure.value.code) == (4, "drift")
@@ -328,8 +278,8 @@ def test_bare_jsonld_reference_is_not_a_listing():
 
 @pytest.mark.parametrize(("body", "diagnostic"), [
     ('{"props":[]}', "search.results is missing or is not an array"),
-    ('{"listings":[{"url":"/vanzare-apartamente"}]}', "search.results[0].url is missing or invalid"),
-    ('{"listings":[{"url":"/robots.txt"}]}', "search.results[0].url is missing or invalid"),
+    (cards({"url": "/vanzare-apartamente"}), "search.results[0].url is missing or invalid"),
+    (cards({"url": "/robots.txt"}), "search.results[0].url is missing or invalid"),
 ])
 def test_search_rejects_non_listing_responses(body, diagnostic):
     with pytest.raises(Failure) as failure:
@@ -337,29 +287,10 @@ def test_search_rejects_non_listing_responses(body, diagnostic):
     assert str(failure.value) == f"Required field {diagnostic}"
 
 
-def test_payload_pagination_takes_precedence_over_outer_metadata():
-    paginator = {"data": [{"url": URL}], "total": 1}
-    wrapped = entry(SEARCH, " \n" + json.dumps({"listings": paginator, "total": 20}))
-    _, paging, _ = search_page(wrapped)
-    assert paging[1] == 1
-    next_data = '<script id="__NEXT_DATA__">{"props":{"total":20}}</script>'
-    ld = {"@type": "ItemList", "itemListElement": [{"url": URL}], "numberOfItems": 1}
-    _, paging, _ = search_page(entry(SEARCH, next_data + '<script type="application/ld+json">'
-                                      + json.dumps(ld) + "</script>"))
-    assert paging[1] == 1
-
-
-def test_html_payload_uses_first_source_and_only_navigation_links():
-    from imobiliare.site import Page
-
-    body = ('<script id="__NEXT_DATA__">{"version":"first"}</script>'
-            '<script id="__NEXT_DATA__">{"version":"second"}</script>'
-            '<script type="application/ld+json">null</script>'
-            '<p href="ignored">No link</p><a>Missing link</a>'
-            '<a href="?page=2" rel="NEXT other">Next</a><a href="?page=3">Other</a>')
-    page = Page(entry(SEARCH, body))
+def test_html_payload_uses_the_first_data_page():
+    page = Page(entry(SEARCH, """<div data-page='{"version":"first"}'></div><p data-page='{"version":"second"}'></p>
+                                 <script>var a = 1;</script><script type="application/ld+json">null</script>"""))
     assert page.version == "first" and page.jsonld == []
-    assert page.links == [("?page=2", ["next", "other"]), ("?page=3", [])]
 
 
 def test_malformed_long_floor_is_an_optional_warning():

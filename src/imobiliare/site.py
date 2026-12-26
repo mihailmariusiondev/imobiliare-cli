@@ -5,7 +5,6 @@ import json
 import math
 import re
 import unicodedata
-from urllib.parse import urljoin
 
 from .client import Failure, ORIGIN, public_url
 
@@ -45,7 +44,6 @@ ALIASES = {
 ROW_FIELDS = ("id", "source_url", "retrieved_utc", *ALIASES, "price_per_m2_source", "public_fields")
 NUMERIC = {"price", "previous_price", "price_per_m2", "usable_m2", "built_m2", "land_m2",
            "rooms", "floor", "total_floors", "year_built", "latitude", "longitude", "views"}
-LIST_KEYS = ("listings", "ads", "adverts", "offers", "properties", "results", "searchResults")
 # Not on a result card, or only on some ads (a price change, a rent): empty there is no sign of a changed page.
 NOT_ON_CARDS = {"listing_code", "price_period", "previous_price", "price_history", "built_m2", "latitude", "longitude",
                 "date_created", "date_published", "date_refreshed", "date_modified", "views"}
@@ -68,9 +66,7 @@ class Page(HTMLParser):
         self.utc = entry["retrieved_utc"]
         self.payload = None
         self.jsonld = []
-        self.links = []
-        self.script = None
-        self.parts = []
+        self.parts = None  # the text of the JSON-LD script being read
         body = entry["body"]
         if body.lstrip().startswith("{"):
             self.payload = load_json(body)
@@ -79,40 +75,30 @@ class Page(HTMLParser):
             self.close()
         if isinstance(self.payload, dict) and "props" in self.payload:
             self.props = self.payload["props"]
-            if isinstance(self.props, dict):
-                self.props = self.props.get("pageProps", self.props)
         else:
             self.props = self.payload
 
     def handle_starttag(self, tag, items):
         attr = dict(items)
-        if tag in ("a", "link") and attr.get("href"):
-            self.links.append((attr["href"], (attr.get("rel") or "").lower().split()))
         if attr.get("data-page") and self.payload is None:
             self.payload = load_json(attr["data-page"])
-        if tag == "script":
-            if attr.get("id") == "__NEXT_DATA__" or attr.get("type") == "application/ld+json":
-                self.script = "next" if attr.get("id") == "__NEXT_DATA__" else "ld"
-                self.parts = []
+        if tag == "script" and attr.get("type") == "application/ld+json":
+            self.parts = []
 
     def handle_data(self, data):
-        if self.script:
+        if self.parts is not None:
             self.parts.append(data)
 
     def handle_endtag(self, tag):
-        if tag == "script" and self.script:
+        if tag == "script" and self.parts is not None:
             value = load_json("".join(self.parts))
-            if self.script == "next" and self.payload is None:
-                self.payload = value
-            if self.script == "ld" and value is not None:
+            if value is not None:
                 self.jsonld.append(value)
-            self.script = None
+            self.parts = None
 
     @property
     def version(self):
-        if isinstance(self.payload, dict):
-            return self.payload.get("version") or self.payload.get("buildId")
-        return None
+        return self.payload.get("version") if isinstance(self.payload, dict) else None
 
 
 def load_json(value):
@@ -205,8 +191,7 @@ def listing_url(value):
 
 
 def entity_url(node):
-    return first(node, ("url", "href", "canonicalUrl", "permalink", "link", "item.url", "item.@id"),
-                 listing_url)
+    return first(node, ("url", "href", "canonicalUrl", "permalink", "link"), listing_url)
 
 
 def listing_id(url):
@@ -262,41 +247,6 @@ def objects(values):
             yield from objects(value.get("@graph", []))
 
 
-def pagination(containers, page, warnings):
-    meta = {}
-    nested = [dig(node, key) for node in containers for key in ("pagination", "meta")]
-    for node in [*containers, *nested]:
-        if not isinstance(node, dict):
-            continue
-        for name, aliases, validate in (
-            ("total", ("total", "totalCount", "totalResults", "numberOfItems"), number),
-            ("last", ("last_page", "lastPage", "totalPages", "pageCount"), number),
-            ("current", ("current_page", "currentPage"), number),
-            ("next", ("next_page_url", "nextPageUrl", "nextUrl"), string),
-            ("has_next", ("hasMorePages", "hasNextPage"), lambda value: value if isinstance(value, bool) else None),
-        ):
-            value = first(node, aliases, validate)
-            if value is not None:
-                meta.setdefault(name, value)
-        if "next_page_url" in node and node["next_page_url"] is None:
-            meta.setdefault("has_next", False)
-        links = node.get("links")
-        if isinstance(links, dict) and "next" in links:
-            link = links["next"]
-            if isinstance(link, str):
-                meta.setdefault("has_next", bool(link))
-                if link:
-                    meta.setdefault("next", link)
-            elif link is None or link is False:
-                meta.setdefault("has_next", False)
-    next_link = next((url for url, rel in page.links if "next" in rel), meta.get("next"))
-    fields = {"next": next_link, "total": meta.get("total"), "last": meta.get("last"),
-              "current": meta.get("current"), "has_next": meta.get("has_next")}
-    known = fields["last"] is not None and fields["current"] is not None  # then a missing next link is no gap
-    warn_optional({k: v for k, v in fields.items() if not (known and k in ("next", "has_next"))}, "search.pagination", warnings)
-    return tuple(fields.values())
-
-
 def warn_optional(fields, prefix, warnings):
     if warnings is not None:
         for field, value in fields.items():
@@ -312,8 +262,6 @@ def lead(label):
 def card(node):
     """Flatten a search result card (display strings and an analytics block) into the fields listing_row reads. shortcut: only the
     highlights seen on sale cards (rooms, surface, land, floor, year) are mapped, upgrade when rent cards show others."""
-    if not isinstance(node, dict):
-        return node
     facts = {h.get("key"): h.get("label") for h in node.get("highlights") or [] if isinstance(h, dict)}
     track = dig(node, "tracking.ga4Item")
     track = track if isinstance(track, dict) else {}
@@ -346,47 +294,19 @@ def section(props, kind):
 def search_page(entry, *, warnings=None):
     page = Page(entry)
     props = page.props if isinstance(page.props, dict) else {}
-    containers = [props]
-    payload_rows = None
     listings = dig(section(props, "results-list"), "listings")
-    if isinstance(listings, list):
-        payload_rows = [card(node) for node in listings]
-        containers.insert(0, props.get("searchMeta"))
-    for root in (props, dig(props, "search"), dig(props, "data")) if payload_rows is None else ():
-        if not isinstance(root, dict):
-            continue
-        if root is not props:
-            containers.append(root)
-        for key in LIST_KEYS:
-            value = root.get(key)
-            if isinstance(value, dict):
-                rows = first(value, ("data", "items", *LIST_KEYS))
-                if isinstance(rows, list):
-                    containers.insert(0, value)
-                    payload_rows = rows
-                    break
-            if isinstance(value, list):
-                payload_rows = value
-                break
-        if payload_rows is not None:
-            break
-    if payload_rows is None:
-        for node in objects(page.jsonld):
-            if node.get("@type") == "ItemList" and isinstance(node.get("itemListElement"), list):
-                containers.insert(0, node)
-                payload_rows = node["itemListElement"]
-                break
-    if payload_rows is None:
+    if not isinstance(listings, list):
         raise ResponseDrift("search.results", "is missing or is not an array")
     rows = []
-    for index, node in enumerate(payload_rows):
+    for index, node in enumerate(listings):
         if not isinstance(node, dict) or not (url := entity_url(node)):
             raise ResponseDrift(f"search.results[{index}].url", "is missing or invalid")
-        item = node.get("item")
-        row = listing_row(item if isinstance(item, dict) else node, url, page.utc)
+        row = listing_row(card(node), url, page.utc)
         warn_optional({field: row[field] for field in ALIASES if field not in NOT_ON_CARDS}, "search.results[]", warnings)
         rows.append(row)
-    return rows, pagination(containers, page, warnings), page.version
+    meta = {name: number(dig(props, f"searchMeta.{key}")) for name, key in (("total", "totalCount"), ("last", "lastPage"), ("current", "currentPage"))}
+    warn_optional(meta, "search.pagination", warnings)
+    return rows, tuple(meta.values()), page.version
 
 
 def detail_page(entry, *, warnings=None):
@@ -493,7 +413,7 @@ def search(client, options, filters, *, snapshot=False):
                 warnings.add(f"search.pagination: page {page_number} is gone, the list changed while it was read")
                 return outcome(None, False)
             raise Failure(4, "search_route_missing", "The public search route was not found")
-        rows, (link, total, last, current, has_next), version = search_page(entry, warnings=warnings)
+        rows, (total, last, current), version = search_page(entry, warnings=warnings)
         parsed += 1
         if version is not None:
             observed_versions.add(str(version))
@@ -547,17 +467,10 @@ def search(client, options, filters, *, snapshot=False):
                 if limit is not None and len(items) >= limit and index + 1 < len(new):
                     return outcome(f"{page_number}:{new[index + 1][0]}", False, limited=True)
         offset = 0
-        has_more = bool(link) or has_next is True or (last is not None and page_number < last)
-        known_end = has_next is False or (last is not None and page_number >= last)
+        has_more = last is not None and page_number < last
+        known_end = last is not None and page_number >= last
         if first_page == 1 and total_seen is not None and len(seen) >= total_seen:
             known_end = True
-        if link:
-            try:
-                next_url = public_url(urljoin(url, link))
-            except Failure as exc:
-                raise Failure(4, "pagination_unverified", "Unsupported next-page URL") from exc
-            if next_url != f"{base}?page={page_number + 1}":
-                raise Failure(4, "pagination_unverified", "Next-page link changed the search scope")
         if has_more and known_end:
             raise Failure(4, "pagination_unverified", "Conflicting pagination signals")
         if not has_more and not known_end and first_page == 1 and total_seen is not None:
