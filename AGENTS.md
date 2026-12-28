@@ -7,7 +7,6 @@ Skill: `skill/SKILL.md`
 |------|---------|
 | Test | `uv sync --locked --group dev && uv run --locked pytest` |
 | Test one | `uv run --locked pytest tests/test_cli.py -k <name>` |
-| README command table | `uv run --locked python scripts/command-inventory.py` (`--check` is what CI runs) |
 
 ## Runtime
 - `uv`, Python >=3.11; dependencies `Protego` (robots.txt) and `cli-session` (Chrome-profile cookies). Live requests are refused outside a mise install.

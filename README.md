@@ -19,7 +19,6 @@ Use an activated virtual environment if your system manages its Python installat
 
 ## Commands
 
-<!-- command-inventory:start -->
 | Command | Purpose | Flags |
 | --- | --- | --- |
 | `imobiliare` | Read public Imobiliare.ro listings. | `--help`, `--json` |
@@ -33,7 +32,6 @@ Use an activated virtual environment if your system manages its Python installat
 | `imobiliare history snapshot` | observe one complete search and save it locally | `--help`, `--json`, `--format`, `--transaction`, `--category`, `--county`, `--city`, `--min-price`, `--max-price`, `--min-surface`, `--max-surface`, `--rooms`, `--floor`, `--seller`, `--currency`, `--details`, `--dry-run` |
 | `imobiliare history show` | read the local observation series for one listing ID | `--help`, `--json`, `--format`, `--fields` |
 | `imobiliare diff` | compare the latest two snapshots of the same search | `--help`, `--json`, `--transaction`, `--category`, `--county`, `--city`, `--min-price`, `--max-price`, `--min-surface`, `--max-surface`, `--rooms`, `--floor`, `--seller`, `--currency`, `--fields`, `--format` |
-<!-- command-inventory:end -->
 
 ## Quick start
 
