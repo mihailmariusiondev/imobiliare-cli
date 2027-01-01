@@ -1,12 +1,12 @@
 """Parse public listing transport. Supported adapter shapes are checked before use."""
 import html
-from html.parser import HTMLParser
 import json
 import math
 import re
 import unicodedata
+from html.parser import HTMLParser
 
-from .client import Failure, ORIGIN, public_url
+from .client import ORIGIN, Failure, public_url
 
 CATEGORIES = {"apartments": "apartamente", "houses": "case-vile", "land": "terenuri"}
 TRANSACTIONS = {"sale": "vanzare", "rent": "inchirieri"}
@@ -78,8 +78,8 @@ class Page(HTMLParser):
         else:
             self.props = self.payload
 
-    def handle_starttag(self, tag, items):
-        attr = dict(items)
+    def handle_starttag(self, tag, attrs):
+        attr = dict(attrs)
         if attr.get("data-page") and self.payload is None:
             self.payload = load_json(attr["data-page"])
         if tag == "script" and attr.get("type") == "application/ld+json":
@@ -407,7 +407,13 @@ def search(client, options, filters, *, snapshot=False):
         url = base if page_number == 1 else f"{base}?page={page_number}"
         if page_number > first_page and client.requests >= client.budget:
             return out_of_budget(str(page_number))
-        entry = client.get(url, fresh=snapshot or options.fresh)
+        try:
+            entry = client.get(url, fresh=snapshot or options.fresh)
+        except Failure as exc:
+            if exc.code != "robots_disallowed" or page_number == first_page or snapshot:  # a snapshot is saved only when complete
+                raise
+            warnings.add(f"search.pagination: the site's robots.txt stops this list at page {page_number - 1}, narrow it with --county or --city")
+            return outcome(None, False)
         if entry["status"] in (404, 410):
             if page_number > first_page and not snapshot:
                 warnings.add(f"search.pagination: page {page_number} is gone, the list changed while it was read")

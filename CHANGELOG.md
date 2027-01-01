@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `search --all-pages` on a list longer than the site's robots.txt allows (pages 1 to 10 today) gives those pages with a warning; it failed with exit 5 and gave nothing.
+- `cli-session` 0.2.0: every request is added to the count the site tools share.
 - `--dry-run` counts the robots.txt request when its saved copy is too old or `--max-age 0` is given (it said one request and sent two).
 - `search` reads only the page shape the site sends (`sections[results-list]`, `searchMeta`). Guessed shapes never seen on a real page are gone, so a changed page is `drift` at once.
 - Exit 3 says to open the site in your Chrome; it said the tool only makes anonymous reads.

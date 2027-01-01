@@ -1,17 +1,29 @@
 """Public GET transport, cache and process-shared request pacing."""
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 import fcntl
-from hashlib import sha256
 import json
 import os
-from pathlib import Path
 import re
 import tempfile
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from hashlib import sha256
+from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
-from cli_session import chrome_major, entries_from_jar, impersonation, jar_from_entries, read_jar, renew_from_chrome, save_jar, send, user_agent
+from cli_session import (
+    Busy,
+    chrome_major,
+    entries_from_jar,
+    impersonation,
+    jar_from_entries,
+    read_jar,
+    renew_from_chrome,
+    save_jar,
+    send,
+    user_agent,
+)
+from cli_session.pacing import Count
 from protego import Protego
 
 ORIGIN = "https://www.imobiliare.ro"
@@ -27,6 +39,8 @@ EXIT_CODES = {0: "ok, empty, partial or not_found", 1: "local failure", 2: "usag
 
 
 class Failure(Exception):
+    next_step: str | None = None  # set by who knows the corrected command
+
     def __init__(self, status, code, message, retryable=False):
         super().__init__(message)
         self.status = status
@@ -191,6 +205,7 @@ class Client:
             return self.robots(fresh=fresh)
         if self.policy is None:
             self.robots()
+        assert self.policy is not None  # robots() has just set it
         if not self.policy.can_fetch(url, AGENT):
             raise Failure(5, "robots_disallowed", f"robots.txt disallows {url}")
         return self._get(url, fresh=fresh)
@@ -245,6 +260,10 @@ class Client:
         delay = max(10, (self.policy.crawl_delay(AGENT) or 0) if self.policy else 0)
         time.sleep(max(0, read_json(clock, 0, (int, float)) + delay - time.time()))
         write_json(clock, time.time())
+        try:
+            Count("imobiliare").take(deadline=time.time() + 120)  # the one total of all programs
+        except Busy as busy:
+            raise Failure(5, "busy", f"Imobiliare.ro is at its request cap until {stamp(busy.until)}; nothing was sent.", True) from None
         self.requests += 1
         jar_file = cookies_path()
         if not read_jar(jar_file):

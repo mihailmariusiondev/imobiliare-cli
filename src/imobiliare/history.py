@@ -1,7 +1,7 @@
 """Local SQLite snapshots, isolated by canonical search and active filters."""
-from contextlib import closing
 import json
 import sqlite3
+from contextlib import closing
 
 from .client import Failure, path_at
 
@@ -68,14 +68,14 @@ def compare(path, scope):
             kind = "new"
         elif after is None:
             kind = "removed"
-        elif all(row["price"] is not None and row["currency"] for row in (before, after)) and (
+        elif before["price"] is not None and before["currency"] and after["price"] is not None and after["currency"] and (
             (before["price"], before["currency"].upper()) != (after["price"], after["currency"].upper())
             or len({before.get("price_period"), after.get("price_period")} - {None}) > 1  # None: older snapshots did not record it
         ):
             kind = "repriced"
         else:
             continue
-        source = after if after is not None else before
+        source = after if after is not None else old[listing_id]
         changes.append({"id": listing_id, "change": kind, "source_url": source["source_url"],
                         "retrieved_utc": source["retrieved_utc"], "before": before, "after": after})
     return {"current_snapshot": current[0], "current_observed_utc": current[1],

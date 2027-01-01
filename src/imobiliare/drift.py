@@ -1,8 +1,8 @@
 """Compare parser contract against the packaged synthetic examples."""
-from importlib.resources import files
 import json
+from importlib.resources import files
 
-from .client import Failure, ORIGIN, public_url
+from .client import ORIGIN, Failure, public_url
 from .site import detail_page, search_page
 
 

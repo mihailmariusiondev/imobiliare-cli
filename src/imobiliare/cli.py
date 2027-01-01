@@ -2,19 +2,40 @@
 import argparse
 import csv
 import difflib
-from importlib.metadata import version
 import json
 import math
 import re
 import sqlite3
 import sys
+from importlib.metadata import version
 
 from cli_session.cli import hint
 
-from .client import BUDGET, BUDGET_ALL, Client, Failure, ROBOTS, config_path, max_age, parse_age, public_url, read_json, stamp
+from .client import (
+    BUDGET,
+    BUDGET_ALL,
+    ROBOTS,
+    Client,
+    Failure,
+    config_path,
+    max_age,
+    parse_age,
+    public_url,
+    read_json,
+    stamp,
+)
 from .drift import drift
 from .history import compare, history_path, observations, save_snapshot, scope_key
-from .site import Page, ResponseDrift, ROW_FIELDS, detail_page, sanitized, search, search_page, search_url
+from .site import (
+    ROW_FIELDS,
+    Page,
+    ResponseDrift,
+    detail_page,
+    sanitized,
+    search,
+    search_page,
+    search_url,
+)
 
 PAGE_SIZE = 30  # listings per search page, as the site's own page sends them
 FILTERS = ("min_price", "max_price", "rooms", "min_surface", "max_surface", "floor", "seller", "currency")
@@ -138,7 +159,7 @@ def make_parser():
     sub.add_argument("--limit", "--amount", "--count", "--max", type=int, help="cap rows, default 30 (one page) without --all-pages")
     sub.add_argument("--fields", type=fields, metavar="A,B", help="keep only these keys of each row (for example id,price)")
     sub.add_argument("--cursor", type=cursor, default=(1, 0), help="resume at a returned next_cursor")
-    sub.add_argument("--all-pages", "--all", action="store_true", help="follow allowed pages to the end")
+    sub.add_argument("--all-pages", "--all", action="store_true", help="follow the pages to the end; the site's robots.txt opens pages 1 to 10 of a list, narrow with --county/--city for more")
     sub.add_argument("--details", action="store_true", help="fetch detail for each listing")
     sub = command("detail", "read one listing by its public URL")
     sub.add_argument("url")
@@ -348,6 +369,7 @@ def execute(argv):
     machine = "--json" in argv
     client = None
     parsed = None
+    data: dict
     try:
         parsed = make_parser().parse_args(argv)
         output_format = getattr(parsed, "format", None)
@@ -370,7 +392,7 @@ def execute(argv):
         status, outcome = exc.status, exc.code
         data = {"requests": client.requests if client else 0}
         message = str(exc)
-        if isinstance(exc, ResponseDrift):
+        if isinstance(exc, ResponseDrift) and parsed:  # only a parsed command reads a page
             command = parsed.command
             if command == "history":
                 command += f" {parsed.history_command}"

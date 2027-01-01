@@ -2,25 +2,33 @@ import csv
 import html
 import io
 import json
-from pathlib import Path
 import re
 import shutil
 import socket
 import subprocess
 import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from cli_session import pacing
 from pytest_socket import SocketBlockedError
+from test_parsers import cards
 
 from imobiliare import cli
-from imobiliare.client import Client, Failure, ORIGIN, ROBOTS, challenge, cookies_path, public_url
+from imobiliare.client import (
+    ORIGIN,
+    ROBOTS,
+    Client,
+    Failure,
+    challenge,
+    cookies_path,
+    public_url,
+)
 from imobiliare.drift import resource
 from imobiliare.history import compare, observations, save_snapshot, scope_key
 from imobiliare.site import detail_page, matches, search_page
-
-from test_parsers import cards
 
 
 @pytest.fixture(autouse=True)
@@ -477,7 +485,7 @@ def test_required_structure_in_synthetic_responses(command, field, change, capsy
             del listing["url"]
         else:
             listing["url"] = {"url": url}
-    doc = json.loads(cards(listing)) if command == "search" else {"listing": listing}
+    doc: dict = json.loads(cards(listing)) if command == "search" else {"listing": listing}
     holder, key = (doc["props"]["sections"][1]["data"], "listings") if command == "search" else (doc, "listing")
     if field in ("search.results", "detail.listing"):
         if change == "remove":
@@ -639,7 +647,7 @@ def test_fields_projection_and_truncated(sample, capsys, monkeypatch):
 # ---- cookie reuse, request budget, dry run (rule 12 and 16) ---------------------------------------------------
 
 def card_doc(sample):
-    return json.loads(html.unescape(re.search(r'data-page="([^"]*)"', sample["search"]["entry"]["body"])[1]))
+    return json.loads(html.unescape(re.findall(r'data-page="([^"]*)"', sample["search"]["entry"]["body"])[0]))
 
 
 def cards_page(sample, ids, page, last, total):
@@ -689,7 +697,7 @@ def test_all_pages_stops_at_200_and_resumes(sample, capsys, monkeypatch):
     data = invoke(["search", "--all-pages", "--json"], capsys)["data"]
     assert len(sent) == data["requests"] == 200 and data["next_cursor"] == "200" and not data["complete"]
     assert data["pages"] == 199 and sent[0].endswith("/robots.txt") and sent[-1].endswith("?page=199")
-    assert all(a != b for a, b in zip(sent, sent[1:]))  # strictly one request at a time, never a repeat
+    assert all(a != b for a, b in zip(sent, sent[1:], strict=False))  # strictly one request at a time, never a repeat
 
 
 def test_budget_stop_never_saves_a_snapshot(sample, capsys, monkeypatch):
@@ -802,6 +810,7 @@ def test_real_shaped_cards(sample):
 def test_a_reader_that_closes_the_pipe_leaves_no_traceback(argv):
     run = subprocess.Popen([sys.executable, "-c", f"import sys; from imobiliare.cli import main; sys.stdin.read(); sys.exit(main({argv}))"],
                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert run.stdin and run.stdout and run.stderr
     run.stdout.close()
     run.stdin.close()
     assert (run.stderr.read(), run.wait()) == ("", 1)
@@ -812,3 +821,25 @@ def test_stored_lists_say_they_are_whole(capsys):
     for argv, outcome in ((["diff", "--county", "Bihor"], "not_found"), (["history", "show", "123"], "not_found")):
         env = invoke(["--json", *argv], capsys)
         assert (env["outcome"], env["data"]["truncated"], env["data"]["next_cursor"]) == (outcome, False, None)
+
+
+def test_a_list_longer_than_the_site_allows_gives_the_pages_it_may(sample, capsys, monkeypatch):
+    """The site's robots.txt opens only the first pages of a list: what was read is the answer, not a failure."""
+    robots = (200, {}, b"User-agent: *\nDisallow: /*page=*\nAllow: /*?page=2$\n")
+    one, two = ((200, {}, cards_page(sample, [n], n, 3, 3)) for n in (1, 2))
+    requests = fake_http(monkeypatch, [robots, one, two])
+    data = invoke(["--json", "search", "--all-pages"], capsys)["data"]
+    assert [item["id"] for item in data["items"]] == ["1", "2"] and len(requests) == 3
+    assert data["truncated"] and data["next_cursor"] is None
+    assert any("page 2" in warning and "robots.txt" in warning for warning in data["warnings"])
+    assert len(json.loads((pacing.COUNTS / "imobiliare.json").read_text())) == len(requests)  # every request is in the count of the site
+
+
+def test_a_full_request_count_is_busy_and_nothing_is_sent(monkeypatch, capsys):
+    from cli_session import pacing
+
+    pacing.CAPS.write_text('{"imobiliare": {"hour": 1}}')
+    pacing.Count("imobiliare").take()  # the hour is full
+    requests = fake_http(monkeypatch, [])
+    error = invoke(["--json", "search"], capsys)
+    assert (error["exit_code"], error["error"]["code"], requests) == (5, "busy", [])

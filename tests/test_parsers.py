@@ -5,7 +5,7 @@ import json
 import pytest
 
 from imobiliare.cli import make_parser, query_filters
-from imobiliare.client import Failure, ORIGIN
+from imobiliare.client import ORIGIN, Failure
 from imobiliare.site import Page, detail_page, number, search_page
 
 
