@@ -131,9 +131,22 @@ def cursor(value):
     return int(page), int(offset or 0)
 
 
+NOTES = r"""
+
+Using it:
+- Requests are GETs with the cookies of the user's Chrome profile, read from disk (IMOBILIARE_CHROME_PROFILE; they come from having opened imobiliare.ro in that Chrome). A block ends the run. `doctor --json` shows the robots report and the cool-down; `selftest` is offline, --live reads public pages.
+- Start with one page. --dry-run first for --all-pages or --details. A run has a request cap (higher with --all-pages); budget_reached plus next_cursor resumes it. All pages only for a scoped search; check the completeness and request counts.
+- --format jsonl or csv for rows. A missing value may be an absent field or an unverified site shape.
+- `diff` needs two complete snapshots with the same filters; local history starts with the first successful one.
+- Search: `search --county Cluj --city Cluj-Napoca --deal rent --kind apartments --max-price 600 --limit 5 --json` (the flags of the olx, storia and publi24 CLIs; --transaction, --category, --property, --estate, --price-max, --amount, --all are aliases; --fields id,price trims rows). --city needs --county; prices in EUR unless --currency RON; `unverified` counts ads that do not state a filtered field.
+- `detail URL --json` reads one listing.
+- Exit 5: stop and report, never loop. Read ok, outcome, exit_code and next_step, not the message text. A wrong flag exits 2 with the corrected command in error.next_step.
+- In a pipe use `set -o pipefail`; never `| head -c` the JSON: use jq or --limit."""
+
+
 def make_parser():
     root = Parser(prog="imobiliare", description="Read public Imobiliare.ro listings.", formatter_class=argparse.RawDescriptionHelpFormatter,
-                  epilog="Exit codes: 0 ok, empty or not found; 1 local failure; 2 usage; 3 the site asks for a sign-in; 4 upstream or page shape changed; 5 blocked or cooling down")
+                  epilog="Exit codes: 0 ok, empty or not found; 1 local failure; 2 usage; 3 the site asks for a sign-in; 4 upstream or page shape changed; 5 blocked or cooling down" + NOTES)
     adjacent_options(root)
     commands = root.add_subparsers(dest="command", required=True)
 
